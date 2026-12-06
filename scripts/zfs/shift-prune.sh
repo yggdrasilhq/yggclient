@@ -45,6 +45,11 @@ run_remote_retry() {
       rm -f "$out_file" "$err_file"
       return 0
     fi
+    if (( rc == FLOCK_CONFLICT_RC )); then
+      cat "$err_file" >&2
+      rm -f "$out_file" "$err_file"
+      return "$rc"
+    fi
     if (( attempt >= max_retries )); then
       cat "$err_file" >&2
       rm -f "$out_file" "$err_file"
@@ -89,6 +94,18 @@ remote_dataset_exists() {
   done
 }
 
+# Build a remote shell command serialized under a per-pool flock on /run/lock (or /tmp).
+remote_flock_cmd() {
+  local timeout="$1" pool="$2"
+  shift 2
+  local cmd_q="" arg
+  for arg in "$@"; do
+    printf -v cmd_q '%s%s%q' "$cmd_q" "${cmd_q:+ }" "$arg"
+  done
+  printf 'd=/run/lock; [ -d "$d" ] || d=/tmp; exec flock -E %d -w %q "$d/shift-prune.%s.lock" %s' \
+    "$FLOCK_CONFLICT_RC" "$timeout" "$pool" "$cmd_q"
+}
+
 # Returns 0 if snapshot exists, 1 if absent, 2 if remote check failed.
 remote_snapshot_exists() {
   local dataset="$1" snap="$2"
@@ -102,38 +119,78 @@ remote_snapshot_exists() {
   return 1
 }
 
-# Destroy a remote snapshot with retries, failing closed on ssh disconnect.
+# Re-check snapshot existence under the same per-pool remote flock.
+# Returns 0 if snapshot exists, 1 if absent, 2 if lock timed out or check failed.
+remote_snapshot_exists_locked() {
+  local dataset="$1" snap="$2"
+  local pool="${dataset%%/*}"
+  local remote_cmd list_out
+  remote_cmd="$(remote_flock_cmd "$REMOTE_LOCK_TIMEOUT" "$pool" zfs list -H -t snapshot -o name -r "$dataset")"
+  if ! list_out="$(run_remote_retry "$remote_cmd")"; then
+    return 2
+  fi
+  if printf '%s\n' "$list_out" | grep -qxF "${dataset}@${snap}"; then
+    return 0
+  fi
+  return 1
+}
+
+# Destroy a remote snapshot with per-pool remote flock serialization and retries,
+# failing closed on ssh disconnect or lock timeout.
 # Return codes:
 #   0: destroyed (or confirmed already absent)
 #   1: failed after retries
-#   2: completion uncertain after ssh disconnect (do not retry; skip dataset)
+#   2: completion uncertain after ssh disconnect or lock timeout (do not retry; skip dataset)
 remote_destroy_snapshot() {
   local dataset="$1" snap="$2"
   local full="${dataset}@${snap}"
+  local pool="${dataset%%/*}"
+  local remote_cmd
+  remote_cmd="$(remote_flock_cmd "$REMOTE_LOCK_TIMEOUT" "$pool" zfs destroy "$full")"
 
   if [[ "$DRY_RUN" == "1" ]]; then
     printf '[DRY-RUN] ' >&2
-    printf '%q ' ssh -n "${SSH_ARGS[@]}" "$REMOTE" zfs destroy "$full" >&2
+    printf '%q ' ssh -n "${SSH_ARGS[@]}" "$REMOTE" "$remote_cmd" >&2
     printf '\n' >&2
     return 0
   fi
 
+  local exists_rc
+  if contains "$full" "${UNCERTAIN_SNAPSHOTS[@]}"; then
+    if remote_snapshot_exists_locked "$dataset" "$snap"; then
+      exists_rc=0
+    else
+      exists_rc=$?
+    fi
+    if (( exists_rc == 1 )); then
+      log "Remote ${full}: snapshot no longer exists under pool lock; treating as destroyed"
+      return 0
+    fi
+    log "ERROR: Remote ${full}: previously uncertain in this run and still not confirmed absent; refusing duplicate destroy"
+    return 2
+  fi
+
   local attempt=0
   local max_retries="${#RETRY_DELAYS[@]}"
-  local rc delay exists_rc
+  local rc delay
 
   while true; do
     rc=0
-    ssh -n "${SSH_ARGS[@]}" "$REMOTE" zfs destroy "$full" || rc=$?
+    ssh -n "${SSH_ARGS[@]}" "$REMOTE" "$remote_cmd" || rc=$?
     if (( rc == 0 )); then
       return 0
     fi
 
+    if (( rc == FLOCK_CONFLICT_RC )); then
+      log "ERROR: Remote ${full}: timed out waiting for pool lock (${pool}); completion uncertain (recording as uncertain and skipping rest of ${dataset})"
+      return 2
+    fi
+
     # SSH exit 255 indicates a transport/connection drop where the remote
-    # `zfs destroy` may still be running. Only treat it as done if already
-    # absent; otherwise fail closed and never re-issue destroy in this run.
+    # `zfs destroy` may still be running. Re-check existence under the same
+    # per-pool lock; only treat it as done if confirmed absent.
     if (( rc == 255 )); then
-      if remote_snapshot_exists "$dataset" "$snap"; then
+      if remote_snapshot_exists_locked "$dataset" "$snap"; then
         exists_rc=0
       else
         exists_rc=$?
@@ -154,7 +211,7 @@ remote_destroy_snapshot() {
     sleep "$delay"
     attempt=$((attempt + 1))
 
-    if remote_snapshot_exists "$dataset" "$snap"; then
+    if remote_snapshot_exists_locked "$dataset" "$snap"; then
       exists_rc=0
     else
       exists_rc=$?
@@ -391,6 +448,8 @@ PRUNE_LOCAL="${SHIFT_PRUNE_LOCAL:-1}"
 PRUNE_REMOTE="${SHIFT_PRUNE_REMOTE:-1}"
 DRY_RUN="${SHIFT_DRY_RUN:-0}"
 RETRY_DELAYS_STR="${SHIFT_RETRY_DELAYS:-2 5 10}"
+REMOTE_LOCK_TIMEOUT="${SHIFT_REMOTE_LOCK_TIMEOUT:-30}"
+FLOCK_CONFLICT_RC=75
 
 read -r -a RETRY_DELAYS <<< "$RETRY_DELAYS_STR"
 

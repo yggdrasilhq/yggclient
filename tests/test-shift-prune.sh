@@ -77,23 +77,46 @@ esac
 EOF
 chmod +x "$FAKE_BIN/zfs"
 
-# Fake ssh for remote calls: strips -n and remote host, then dispatches zfs commands
-# against $TEST_STATE/remote/<dataset>.snaps with programmable failure injection.
-cat > "$FAKE_BIN/ssh" <<'EOF'
+# Fake ssh for remote calls: strips -n and remote host, then dispatches either
+# direct `zfs ...` commands or shell-wrapped `flock ... zfs ...` commands against
+# $TMPDIR_TEST/remote_bin with programmable failure injection.
+REMOTE_FAKE_BIN="$TMPDIR_TEST/remote_bin"
+mkdir -p "$REMOTE_FAKE_BIN"
+
+cat > "$REMOTE_FAKE_BIN/flock" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+conflict_rc=1
+timeout=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -E) conflict_rc="$2"; shift 2 ;;
+    -w) timeout="$2"; shift 2 ;;
+    --) shift; break ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+
+lock_path="$1"; shift
+lock_name="${lock_path##*/}"
+lock_dir="${SHIFT_TEST_STATE:?}/locks"
+mkdir -p "$lock_dir"
+real_lock="${lock_dir}/${lock_name}"
+
+printf '%s timeout=%s cmd=%s\n' "$lock_name" "$timeout" "$*" >> "${SHIFT_TEST_STATE}/flock.log"
+
+exec /usr/bin/flock -E "$conflict_rc" -w "${timeout:-30}" "$real_lock" "$@"
+EOF
+chmod +x "$REMOTE_FAKE_BIN/flock"
+
+cat > "$REMOTE_FAKE_BIN/zfs" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 state_dir="${SHIFT_TEST_STATE:?}/remote"
 mkdir -p "$state_dir"
 
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    -n) shift ;;
-    *@*) shift; break ;;
-    *) shift ;;
-  esac
-done
-
-cmd="$1"; shift # zfs
 sub="$1"; shift
 
 fail_if_configured() {
@@ -199,6 +222,26 @@ case "$sub" in
     exit 1
     ;;
 esac
+EOF
+chmod +x "$REMOTE_FAKE_BIN/zfs"
+
+cat > "$FAKE_BIN/ssh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+
+while [[ \$# -gt 0 ]]; do
+  case "\$1" in
+    -n) shift ;;
+    *@*) shift; break ;;
+    *) shift ;;
+  esac
+done
+
+export PATH="$REMOTE_FAKE_BIN:\$PATH"
+if [[ \$# -eq 1 && "\$1" != zfs* ]]; then
+  exec bash -c "\$1"
+fi
+exec "\$@"
 EOF
 chmod +x "$FAKE_BIN/ssh"
 
@@ -465,5 +508,101 @@ if ! printf '%s' "$err10" | grep -qF "backup/k"; then
   echo "FAIL: case10 summary should name dataset backup/k" >&2
   exit 1
 fi
+
+# --- Test 11: Repeated mapping in one run does not issue a second destroy after uncertain result ---
+S11="$TMPDIR_TEST/case11"
+mkdir -p "$S11"
+setup_snaps "$S11" local "tank/m" shift-1 shift-2 shift-3
+setup_snaps "$S11" remote "backup/m" shift-1 shift-2 shift-3
+touch "$S11/delayed_destroy_backup_m_shift-1"
+
+set +e
+err11=$(
+  PATH="$FAKE_BIN:$PATH" \
+  SHIFT_TEST_STATE="$S11" \
+  SHIFT_RETRY_DELAYS="0 0 0" \
+  SHIFT_REMOTE_LOCK_TIMEOUT="1" \
+  SHIFT_REMOTE="root@backup.example.invalid" \
+  SHIFT_DATASET_MAPS="tank/m=backup/m,tank/m=backup/m" \
+  bash "$SHIFT_PRUNE" push --keep-local 1 --keep-remote 1 2>&1
+)
+rc11=$?
+set -e
+if [[ "$rc11" -eq 0 ]]; then
+  echo "FAIL: case11 expected non-zero exit when repeated mapping hits uncertain destroy" >&2
+  exit 1
+fi
+m_shift1_attempts="$(grep -c '^backup/m@shift-1$' "$S11/remote_destroy_attempts.log" || true)"
+assert_eq "$m_shift1_attempts" "1" "case11 repeated mapping must not issue a second destroy for uncertain snapshot"
+if ! grep -q '^shift-prune\.backup\.lock ' "$S11/flock.log"; then
+  echo "FAIL: case11 expected per-pool flock to be used" >&2
+  exit 1
+fi
+
+# --- Test 12: Second run while first destroy holds pool lock (a) times out as uncertain, (b) waits and never destroys concurrently ---
+S12A="$TMPDIR_TEST/case12a"
+mkdir -p "$S12A/locks"
+setup_snaps "$S12A" local "tank/n" shift-1 shift-2 shift-3
+setup_snaps "$S12A" remote "backup/n" shift-1 shift-2 shift-3
+
+# Simulate an in-flight first destroy holding the pool lock longer than SHIFT_REMOTE_LOCK_TIMEOUT
+/usr/bin/flock -x "$S12A/locks/shift-prune.backup.lock" sleep 2 &
+holder_pid=$!
+sleep 0.1
+
+set +e
+err12a=$(
+  PATH="$FAKE_BIN:$PATH" \
+  SHIFT_TEST_STATE="$S12A" \
+  SHIFT_RETRY_DELAYS="0 0 0" \
+  SHIFT_REMOTE_LOCK_TIMEOUT="0" \
+  SHIFT_REMOTE="root@backup.example.invalid" \
+  SHIFT_DATASET_MAPS="tank/n=backup/n" \
+  bash "$SHIFT_PRUNE" push --keep-local 1 --keep-remote 1 2>&1
+)
+rc12a=$?
+set -e
+wait "$holder_pid" || true
+
+if [[ "$rc12a" -eq 0 ]]; then
+  echo "FAIL: case12a expected non-zero exit when pool lock times out" >&2
+  exit 1
+fi
+n_attempts_12a=0
+if [[ -f "$S12A/remote_destroy_attempts.log" ]]; then
+  n_attempts_12a="$(wc -l < "$S12A/remote_destroy_attempts.log")"
+  n_attempts_12a="${n_attempts_12a// /}"
+fi
+assert_eq "$n_attempts_12a" "0" "case12a lock timeout must not invoke zfs destroy"
+if ! printf '%s' "$err12a" | grep -qi "uncertain"; then
+  echo "FAIL: case12a lock timeout must be reported as uncertain" >&2
+  exit 1
+fi
+
+S12B="$TMPDIR_TEST/case12b"
+mkdir -p "$S12B/locks"
+setup_snaps "$S12B" local "tank/p" shift-1 shift-2 shift-3
+setup_snaps "$S12B" remote "backup/p" shift-1 shift-2 shift-3
+
+# Hold the lock briefly, finish destroying shift-1 under the lock, then release it
+(
+  /usr/bin/flock -x "$S12B/locks/shift-prune.backup.lock" bash -c '
+    sleep 0.3
+    printf "%s\n" "shift-2" "shift-3" > "$1/remote/backup_p.snaps"
+  ' _ "$S12B"
+) &
+holder_pid_b=$!
+sleep 0.05
+
+PATH="$FAKE_BIN:$PATH" \
+SHIFT_TEST_STATE="$S12B" \
+SHIFT_RETRY_DELAYS="0 0 0" \
+SHIFT_REMOTE_LOCK_TIMEOUT="5" \
+SHIFT_REMOTE="root@backup.example.invalid" \
+SHIFT_DATASET_MAPS="tank/p=backup/p" \
+bash "$SHIFT_PRUNE" push --keep-local 2 --keep-remote 2
+
+wait "$holder_pid_b"
+assert_eq "$(tr '\n' ' ' < "$S12B/remote/backup_p.snaps" | sed 's/ $//')" "shift-2 shift-3" "case12b second run waited for lock and left shift-2 shift-3 intact"
 
 echo "PASS: all shift-prune tests passed"

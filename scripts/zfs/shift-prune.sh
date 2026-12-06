@@ -187,12 +187,13 @@ remote_snapshot_exists_locked() {
   done
 }
 
-# Destroy a remote snapshot with per-pool remote flock serialization and retries,
-# failing closed on ssh disconnect or lock timeout.
+# Destroy a remote snapshot with per-pool remote flock serialization and retries.
+# On ssh disconnect (exit 255), re-checks existence under the pool lock and retries
+# with backoff if still present, failing closed if uncertain or budget exhausted.
 # Return codes:
 #   0: destroyed (or confirmed already absent)
 #   1: failed after retries
-#   2: completion uncertain after ssh disconnect or lock timeout (do not retry; skip dataset)
+#   2: completion uncertain after ssh disconnect or lock timeout (skip dataset)
 remote_destroy_snapshot() {
   local dataset="$1" snap="$2"
   local full="${dataset}@${snap}"
@@ -241,20 +242,33 @@ remote_destroy_snapshot() {
 
     # SSH exit 255 indicates a transport/connection drop where the remote
     # `zfs destroy` may still be running. Re-check existence under the same
-    # per-pool lock; only treat it as done if confirmed absent.
+    # per-pool lock: treat as done if confirmed absent, retry under lock if
+    # still present and budget remains, or fail closed if uncertain/exhausted.
     if (( rc == 255 )); then
-      rm -f "$out_file"
       if remote_snapshot_exists_locked "$dataset" "$snap"; then
         exists_rc=0
       else
         exists_rc=$?
       fi
       if (( exists_rc == 1 )); then
+        rm -f "$out_file"
         log "Remote ${full}: snapshot no longer exists after ssh disconnect; treating as destroyed"
         return 0
+      elif (( exists_rc != 0 )); then
+        rm -f "$out_file"
+        log "ERROR: Remote ${full}: ssh disconnect during destroy (exit ${rc}); completion uncertain (recording as uncertain and skipping rest of ${dataset})"
+        return 2
       fi
-      log "ERROR: Remote ${full}: ssh disconnect during destroy (exit ${rc}); completion uncertain (recording as uncertain and skipping rest of ${dataset})"
-      return 2
+      if (( attempt >= max_retries )); then
+        rm -f "$out_file"
+        log "ERROR: Remote ${full}: ssh disconnect during destroy (exit ${rc}) and retry budget exhausted; completion uncertain (recording as uncertain and skipping rest of ${dataset})"
+        return 2
+      fi
+      delay="${RETRY_DELAYS[$attempt]}"
+      log "Remote destroy hit ssh disconnect for ${full} (exit ${rc}, attempt $((attempt + 1))/$((max_retries + 1))); snapshot still present under lock, retrying in ${delay}s"
+      sleep "$delay"
+      attempt=$((attempt + 1))
+      continue
     fi
 
     if ! grep -qxF 'SHIFT_PRUNE_LOCKED' "$out_file"; then

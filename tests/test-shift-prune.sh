@@ -488,7 +488,7 @@ if ! printf '%s' "$err6" | grep -qF "tank/f"; then
   exit 1
 fi
 
-# --- Test 7: SSH disconnect during in-flight destroy that completes late fails closed ---
+# --- Test 7: SSH disconnect during in-flight destroy that completes late is resolved on locked retry without duplicate destroy ---
 S7="$TMPDIR_TEST/case7"
 mkdir -p "$S7"
 setup_snaps "$S7" local "tank/g" shift-1 shift-2 shift-3
@@ -497,7 +497,6 @@ setup_snaps "$S7" local "tank/h" shift-1 shift-2
 setup_snaps "$S7" remote "backup/h" shift-1 shift-2
 touch "$S7/delayed_destroy_backup_g_shift-1"
 
-set +e
 err7=$(
   PATH="$FAKE_BIN:$PATH" \
   SHIFT_TEST_STATE="$S7" \
@@ -506,24 +505,14 @@ err7=$(
   SHIFT_DATASET_MAPS="tank/g=backup/g,tank/h=backup/h" \
   bash "$SHIFT_PRUNE" push --keep-local 1 --keep-remote 1 2>&1
 )
-rc7=$?
-set -e
-if [[ "$rc7" -eq 0 ]]; then
-  echo "FAIL: case7 expected non-zero exit when destroy completion is uncertain" >&2
-  exit 1
-fi
 g_shift1_attempts="$(grep -c '^backup/g@shift-1$' "$S7/remote_destroy_attempts.log" || true)"
 g_shift2_attempts="$(grep -c '^backup/g@shift-2$' "$S7/remote_destroy_attempts.log" || true)"
-assert_eq "$g_shift1_attempts" "1" "case7 must not issue a second destroy after ssh disconnect"
-assert_eq "$g_shift2_attempts" "0" "case7 must skip remaining snapshots of backup/g after uncertain destroy"
-assert_eq "$(tr '\n' ' ' < "$S7/remote/backup_g.snaps" | sed 's/ $//')" "shift-2 shift-3" "case7 late-completing first destroy removed shift-1 while shift-2 stayed untouched"
+assert_eq "$g_shift1_attempts" "1" "case7 must not issue a second zfs destroy when locked retry sees snapshot already gone"
+assert_eq "$g_shift2_attempts" "1" "case7 must continue pruning shift-2 after locked retry confirms shift-1 is gone"
+assert_eq "$(tr '\n' ' ' < "$S7/remote/backup_g.snaps" | sed 's/ $//')" "shift-3" "case7 late-completing first destroy and shift-2 both removed"
 assert_eq "$(tr '\n' ' ' < "$S7/remote/backup_h.snaps" | sed 's/ $//')" "shift-2" "case7 other dataset backup/h still pruned"
-if ! printf '%s' "$err7" | grep -qi "uncertain"; then
-  echo "FAIL: case7 summary should record snapshot as uncertain" >&2
-  exit 1
-fi
-if ! printf '%s' "$err7" | grep -qF "backup/g"; then
-  echo "FAIL: case7 summary should name dataset backup/g" >&2
+if ! printf '%s' "$err7" | grep -qF "already gone under pool lock"; then
+  echo "FAIL: case7 should report shift-1 already gone under pool lock on retry" >&2
   exit 1
 fi
 
@@ -602,7 +591,9 @@ S11="$TMPDIR_TEST/case11"
 mkdir -p "$S11"
 setup_snaps "$S11" local "tank/m" shift-1 shift-2 shift-3
 setup_snaps "$S11" remote "backup/m" shift-1 shift-2 shift-3
-touch "$S11/delayed_destroy_backup_m_shift-1"
+touch "$S11/fail_destroy_backup_m"
+printf 'always' > "$S11/fail_destroy_backup_m"
+printf '255' > "$S11/fail_rc_destroy_backup_m"
 
 set +e
 err11=$(
@@ -621,7 +612,7 @@ if [[ "$rc11" -eq 0 ]]; then
   exit 1
 fi
 m_shift1_attempts="$(grep -c '^backup/m@shift-1$' "$S11/remote_destroy_attempts.log" || true)"
-assert_eq "$m_shift1_attempts" "1" "case11 repeated mapping must not issue a second destroy for uncertain snapshot"
+assert_eq "$m_shift1_attempts" "4" "case11 repeated mapping must not issue another destroy after uncertain result"
 if ! grep -q '^shift-prune\.backup\.lock ' "$S11/flock.log"; then
   echo "FAIL: case11 expected per-pool flock to be used" >&2
   exit 1
@@ -937,6 +928,79 @@ out19=$(
 assert_eq "$(tr '\n' ' ' < "$S19/local/tank_w.snaps" | sed 's/ $//')" "shift-3" "case19 local source pruned when remote destination is genuinely absent"
 if ! printf '%s' "$out19" | grep -qi "dataset missing, skipping"; then
   echo "FAIL: case19 expected missing remote dataset to be skipped" >&2
+  exit 1
+fi
+
+# --- Test 20: SSH disconnect (exit 255) during destroy, locked check finds snapshot still present -> retries under lock and succeeds ---
+S20="$TMPDIR_TEST/case20"
+mkdir -p "$S20"
+setup_snaps "$S20" local "tank/x" shift-1 shift-2 shift-3
+setup_snaps "$S20" remote "backup/x" shift-1 shift-2 shift-3
+printf '1' > "$S20/fail_destroy_backup_x"
+printf '255' > "$S20/fail_rc_destroy_backup_x"
+printf '%s' 'ssh: connection closed during destroy' > "$S20/fail_msg_destroy_backup_x"
+
+out20=$(
+  PATH="$FAKE_BIN:$PATH" \
+  SHIFT_TEST_STATE="$S20" \
+  SHIFT_RETRY_DELAYS="0 0" \
+  SHIFT_REMOTE="root@backup.example.invalid" \
+  SHIFT_DATASET_MAPS="tank/x=backup/x" \
+  bash "$SHIFT_PRUNE" push --keep-local 1 --keep-remote 1 2>&1
+)
+x_shift1_attempts="$(grep -c '^backup/x@shift-1$' "$S20/remote_destroy_attempts.log" || true)"
+x_shift2_attempts="$(grep -c '^backup/x@shift-2$' "$S20/remote_destroy_attempts.log" || true)"
+assert_eq "$x_shift1_attempts" "2" "case20 expected initial attempt plus one retry after ssh disconnect when snapshot still present"
+assert_eq "$x_shift2_attempts" "1" "case20 expected shift-2 to be pruned after shift-1 retry succeeded"
+assert_eq "$(tr '\n' ' ' < "$S20/remote/backup_x.snaps" | sed 's/ $//')" "shift-3" "case20 remote snapshots should be pruned to shift-3"
+if ! printf '%s' "$out20" | grep -qF "snapshot still present under lock, retrying"; then
+  echo "FAIL: case20 expected retry log after ssh disconnect with snapshot still present" >&2
+  exit 1
+fi
+if ! grep -q '^shift-prune\.backup\.lock ' "$S20/flock.log"; then
+  echo "FAIL: case20 expected per-pool flock to be used" >&2
+  exit 1
+fi
+
+# --- Test 21: SSH disconnect (exit 255) on every attempt -> uncertain after retry budget, dataset stops, no concurrent destroy ---
+S21="$TMPDIR_TEST/case21"
+mkdir -p "$S21"
+setup_snaps "$S21" local "tank/y" shift-1 shift-2 shift-3
+setup_snaps "$S21" remote "backup/y" shift-1 shift-2 shift-3
+printf 'always' > "$S21/fail_destroy_backup_y"
+printf '255' > "$S21/fail_rc_destroy_backup_y"
+printf '%s' 'ssh: connection closed during destroy' > "$S21/fail_msg_destroy_backup_y"
+
+set +e
+err21=$(
+  PATH="$FAKE_BIN:$PATH" \
+  SHIFT_TEST_STATE="$S21" \
+  SHIFT_RETRY_DELAYS="0 0" \
+  SHIFT_REMOTE="root@backup.example.invalid" \
+  SHIFT_DATASET_MAPS="tank/y=backup/y" \
+  bash "$SHIFT_PRUNE" push --keep-local 1 --keep-remote 1 2>&1
+)
+rc21=$?
+set -e
+if [[ "$rc21" -eq 0 ]]; then
+  echo "FAIL: case21 expected non-zero exit when ssh disconnect exhausts retry budget" >&2
+  exit 1
+fi
+y_shift1_attempts="$(grep -c '^backup/y@shift-1$' "$S21/remote_destroy_attempts.log" || true)"
+y_shift2_attempts="$(grep -c '^backup/y@shift-2$' "$S21/remote_destroy_attempts.log" || true)"
+assert_eq "$y_shift1_attempts" "3" "case21 expected 1 initial attempt plus 2 retries (SHIFT_RETRY_DELAYS='0 0')"
+assert_eq "$y_shift2_attempts" "0" "case21 must stop dataset after uncertain result"
+assert_eq "$(tr '\n' ' ' < "$S21/remote/backup_y.snaps" | sed 's/ $//')" "shift-1 shift-2 shift-3" "case21 remote snapshots must remain intact"
+if ! printf '%s' "$err21" | grep -qi "uncertain"; then
+  echo "FAIL: case21 expected uncertain failure to be reported" >&2
+  exit 1
+fi
+if ! printf '%s' "$err21" | grep -qF "backup/y"; then
+  echo "FAIL: case21 expected dataset backup/y in error output" >&2
+  exit 1
+fi
+if ! grep -q '^shift-prune\.backup\.lock ' "$S21/flock.log"; then
+  echo "FAIL: case21 expected per-pool flock to be used" >&2
   exit 1
 fi
 

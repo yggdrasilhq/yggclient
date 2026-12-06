@@ -162,13 +162,27 @@ case "$sub" in
         mv "${snap_file}.tmp" "$snap_file"
       done
     else
-      fail_if_configured "exists_${ds_key}"
-      snap_file="$state_dir/${ds_key}.snaps"
-      if [[ ! -f "$snap_file" ]]; then
-        echo "cannot open '$dataset': dataset does not exist" >&2
-        exit 1
+      target="${*: -1}"
+      if [[ "$target" == *"@"* ]]; then
+        dataset="${target%%@*}"
+        snap="${target#*@}"
+        ds_key="${dataset//\//_}"
+        fail_if_configured "snap_exists_${ds_key}" 1 "cannot open '${target}': I/O error"
+        snap_file="$state_dir/${ds_key}.snaps"
+        if [[ ! -f "$snap_file" ]] || ! grep -qxF "$snap" "$snap_file"; then
+          echo "cannot open '$target': dataset does not exist" >&2
+          exit 1
+        fi
+        printf '%s\n' "$target"
+      else
+        fail_if_configured "exists_${ds_key}"
+        snap_file="$state_dir/${ds_key}.snaps"
+        if [[ ! -f "$snap_file" ]]; then
+          echo "cannot open '$dataset': dataset does not exist" >&2
+          exit 1
+        fi
+        printf '%s\n' "$dataset"
       fi
-      printf '%s\n' "$dataset"
     fi
     ;;
   destroy)
@@ -596,16 +610,28 @@ setup_snaps "$S12B" remote "backup/p" shift-1 shift-2 shift-3
 holder_pid_b=$!
 sleep 0.05
 
-PATH="$FAKE_BIN:$PATH" \
-SHIFT_TEST_STATE="$S12B" \
-SHIFT_RETRY_DELAYS="0 0 0" \
-SHIFT_REMOTE_LOCK_TIMEOUT="5" \
-SHIFT_REMOTE="root@backup.example.invalid" \
-SHIFT_DATASET_MAPS="tank/p=backup/p" \
-bash "$SHIFT_PRUNE" push --keep-local 2 --keep-remote 2
+out12b=$(
+  PATH="$FAKE_BIN:$PATH" \
+  SHIFT_TEST_STATE="$S12B" \
+  SHIFT_RETRY_DELAYS="0 0 0" \
+  SHIFT_REMOTE_LOCK_TIMEOUT="5" \
+  SHIFT_REMOTE="root@backup.example.invalid" \
+  SHIFT_DATASET_MAPS="tank/p=backup/p" \
+  bash "$SHIFT_PRUNE" push --keep-local 2 --keep-remote 2 2>&1
+)
 
 wait "$holder_pid_b"
 assert_eq "$(tr '\n' ' ' < "$S12B/remote/backup_p.snaps" | sed 's/ $//')" "shift-2 shift-3" "case12b second run waited for lock and left shift-2 shift-3 intact"
+p_attempts_12b=0
+if [[ -f "$S12B/remote_destroy_attempts.log" ]]; then
+  p_attempts_12b="$(wc -l < "$S12B/remote_destroy_attempts.log")"
+  p_attempts_12b="${p_attempts_12b// /}"
+fi
+assert_eq "$p_attempts_12b" "0" "case12b second run must issue no second zfs destroy when snapshot is already gone under lock"
+if ! printf '%s' "$out12b" | grep -qi "already gone"; then
+  echo "FAIL: case12b expected output to report snapshot already gone" >&2
+  exit 1
+fi
 
 # --- Test 13: /run/lock absent on remote -> fail closed, no destroy, reported uncertain ---
 S13="$TMPDIR_TEST/case13"
@@ -680,5 +706,76 @@ if ! printf '%s' "$err14" | grep -q "failed to destroy backup/r@shift-1"; then
   echo "FAIL: case14 expected destroy failure message for backup/r@shift-1" >&2
   exit 1
 fi
+
+# --- Test 15: ALREADY_GONE is counted as destroyed and pruning continues to next snapshot ---
+S15="$TMPDIR_TEST/case15"
+mkdir -p "$S15/run_lock"
+setup_snaps "$S15" local "tank/s" shift-1 shift-2 shift-3
+setup_snaps "$S15" remote "backup/s" shift-1 shift-2 shift-3
+
+(
+  /usr/bin/flock -x "$S15/run_lock/shift-prune.backup.lock" bash -c '
+    sleep 0.3
+    printf "%s\n" "shift-2" "shift-3" > "$1/remote/backup_s.snaps"
+  ' _ "$S15"
+) &
+holder_pid_15=$!
+sleep 0.05
+
+out15=$(
+  PATH="$FAKE_BIN:$PATH" \
+  SHIFT_TEST_STATE="$S15" \
+  SHIFT_RETRY_DELAYS="0 0 0" \
+  SHIFT_REMOTE_LOCK_TIMEOUT="5" \
+  SHIFT_REMOTE="root@backup.example.invalid" \
+  SHIFT_DATASET_MAPS="tank/s=backup/s" \
+  bash "$SHIFT_PRUNE" push --keep-local 1 --keep-remote 1 2>&1
+)
+
+wait "$holder_pid_15"
+assert_eq "$(tr '\n' ' ' < "$S15/remote/backup_s.snaps" | sed 's/ $//')" "shift-3" "case15 keeps shift-3 after shift-1 already gone and shift-2 destroyed"
+s_shift1_attempts="$(grep -c '^backup/s@shift-1$' "$S15/remote_destroy_attempts.log" || true)"
+s_shift2_attempts="$(grep -c '^backup/s@shift-2$' "$S15/remote_destroy_attempts.log" || true)"
+assert_eq "$s_shift1_attempts" "0" "case15 shift-1 must not issue zfs destroy when already gone"
+assert_eq "$s_shift2_attempts" "1" "case15 shift-2 must still be destroyed after shift-1 counted as destroyed"
+if ! printf '%s' "$out15" | grep -qi "already gone"; then
+  echo "FAIL: case15 expected output to report shift-1 already gone" >&2
+  exit 1
+fi
+
+# --- Test 16: Locked existence check error (not 'does not exist') fails closed with no destroy ---
+S16="$TMPDIR_TEST/case16"
+mkdir -p "$S16"
+setup_snaps "$S16" local "tank/t" shift-1 shift-2 shift-3
+setup_snaps "$S16" remote "backup/t" shift-1 shift-2 shift-3
+printf 'always' > "$S16/fail_snap_exists_backup_t"
+
+set +e
+err16=$(
+  PATH="$FAKE_BIN:$PATH" \
+  SHIFT_TEST_STATE="$S16" \
+  SHIFT_RETRY_DELAYS="0 0" \
+  SHIFT_REMOTE_LOCK_TIMEOUT="1" \
+  SHIFT_REMOTE="root@backup.example.invalid" \
+  SHIFT_DATASET_MAPS="tank/t=backup/t" \
+  bash "$SHIFT_PRUNE" push --keep-local 1 --keep-remote 1 2>&1
+)
+rc16=$?
+set -e
+if [[ "$rc16" -eq 0 ]]; then
+  echo "FAIL: case16 expected non-zero exit when locked existence check errors" >&2
+  exit 1
+fi
+t_attempts_16=0
+if [[ -f "$S16/remote_destroy_attempts.log" ]]; then
+  t_attempts_16="$(wc -l < "$S16/remote_destroy_attempts.log")"
+  t_attempts_16="${t_attempts_16// /}"
+fi
+assert_eq "$t_attempts_16" "0" "case16 existence check error must not invoke zfs destroy"
+if printf '%s' "$err16" | grep -qi "already gone"; then
+  echo "FAIL: case16 existence check error must not report already gone" >&2
+  exit 1
+fi
+assert_eq "$(tr '\n' ' ' < "$S16/remote/backup_t.snaps" | sed 's/ $//')" "shift-1 shift-2 shift-3" "case16 remote snapshots left intact"
 
 echo "PASS: all shift-prune tests passed"

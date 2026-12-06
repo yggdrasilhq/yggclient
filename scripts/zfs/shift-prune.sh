@@ -94,6 +94,17 @@ remote_dataset_exists() {
 # that pool via ssh to that host, so a host-local lock at
 # /run/lock/shift-prune.<pool>.lock is shared by all executors and no
 # cross-host locking is needed.
+_remote_flock_wrap() {
+  local timeout="$1" pool="$2"
+  shift 2
+  local cmd_q="" arg
+  for arg in "$@"; do
+    printf -v cmd_q '%s%s%q' "$cmd_q" "${cmd_q:+ }" "$arg"
+  done
+  printf 'if [ ! -d /run/lock ] || [ ! -w /run/lock ]; then echo "shift-prune: /run/lock missing or not writable on remote" >&2; exit 1; fi; exec flock -w %q /run/lock/shift-prune.%s.lock %s' \
+    "$timeout" "$pool" "$cmd_q"
+}
+
 remote_flock_cmd() {
   local timeout="$1" pool="$2"
   shift 2
@@ -101,8 +112,13 @@ remote_flock_cmd() {
   for arg in "$@"; do
     printf -v cmd_q '%s%s%q' "$cmd_q" "${cmd_q:+ }" "$arg"
   done
-  printf 'if [ ! -d /run/lock ] || [ ! -w /run/lock ]; then echo "shift-prune: /run/lock missing or not writable on remote" >&2; exit 1; fi; exec flock -w %q /run/lock/shift-prune.%s.lock sh -c %q' \
-    "$timeout" "$pool" "echo SHIFT_PRUNE_LOCKED; exec ${cmd_q}"
+  _remote_flock_wrap "$timeout" "$pool" sh -c "echo SHIFT_PRUNE_LOCKED; exec ${cmd_q}"
+}
+
+remote_destroy_flock_cmd() {
+  local timeout="$1" pool="$2" full="$3"
+  local inner_script='echo SHIFT_PRUNE_LOCKED; if err=$(zfs list -H -o name "$1" 2>&1 >/dev/null); then exec zfs destroy "$1"; fi; if printf "%s\n" "$err" | grep -qi "does not exist"; then echo SHIFT_PRUNE_ALREADY_GONE; exit 0; fi; printf "%s\n" "$err" >&2; exit 1'
+  _remote_flock_wrap "$timeout" "$pool" sh -c "$inner_script" _ "$full"
 }
 
 # Returns 0 if snapshot exists, 1 if absent, 2 if remote check failed.
@@ -173,7 +189,7 @@ remote_destroy_snapshot() {
   local full="${dataset}@${snap}"
   local pool="${dataset%%/*}"
   local remote_cmd
-  remote_cmd="$(remote_flock_cmd "$REMOTE_LOCK_TIMEOUT" "$pool" zfs destroy "$full")"
+  remote_cmd="$(remote_destroy_flock_cmd "$REMOTE_LOCK_TIMEOUT" "$pool" "$full")"
 
   if [[ "$DRY_RUN" == "1" ]]; then
     printf '[DRY-RUN] ' >&2
@@ -207,6 +223,9 @@ remote_destroy_snapshot() {
     rc=0
     ssh -n "${SSH_ARGS[@]}" "$REMOTE" "$remote_cmd" >"$out_file" || rc=$?
     if (( rc == 0 )); then
+      if grep -qxF 'SHIFT_PRUNE_ALREADY_GONE' "$out_file"; then
+        log "Remote ${full}: snapshot already gone under pool lock; treating as destroyed"
+      fi
       rm -f "$out_file"
       return 0
     fi

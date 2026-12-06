@@ -1185,4 +1185,53 @@ rm -f "$REMOTE_FAKE_BIN/grep"
 assert_eq "$(tr '\n' ' ' < "$S26/local/tank_z5.snaps" | sed 's/ $//')" "shift-3" "case26 local snapshots pruned"
 assert_eq "$(tr '\n' ' ' < "$S26/remote/backup_z5.snaps" | sed 's/ $//')" "shift-3" "case26 remote snapshots pruned without remote grep"
 
+# --- Test 27: Remote matching step failure after listing -> no ALREADY_GONE, no destroy, uncertain ---
+S27="$TMPDIR_TEST/case27"
+mkdir -p "$S27"
+setup_snaps "$S27" local "tank/z6" shift-1 shift-2 shift-3
+setup_snaps "$S27" remote "backup/z6" shift-1 shift-2 shift-3
+cat > "$REMOTE_FAKE_BIN/sh" <<'EOF'
+#!/usr/bin/env bash
+echo "SHIFT_PRUNE_LOCKED"
+if [[ "$*" == *"zfs destroy"* ]]; then
+  zfs list -H -o name -t snapshot -d 1 "$4" >/dev/null
+  exit 1
+fi
+zfs list -H -o name -t snapshot -d 1 "${2##* }" >/dev/null
+exit 1
+EOF
+chmod +x "$REMOTE_FAKE_BIN/sh"
+
+set +e
+err27=$(
+  PATH="$FAKE_BIN:$PATH" \
+  SHIFT_TEST_STATE="$S27" \
+  SHIFT_RETRY_DELAYS="0 0" \
+  SHIFT_REMOTE="root@backup.example.invalid" \
+  SHIFT_DATASET_MAPS="tank/z6=backup/z6" \
+  bash "$SHIFT_PRUNE" push --keep-local 1 --keep-remote 1 2>&1
+)
+rc27=$?
+set -e
+rm -f "$REMOTE_FAKE_BIN/sh"
+if [[ "$rc27" -eq 0 ]]; then
+  echo "FAIL: case27 expected non-zero exit when remote matching step fails after listing" >&2
+  exit 1
+fi
+z6_attempts=0
+if [[ -f "$S27/remote_destroy_attempts.log" ]]; then
+  z6_attempts="$(wc -l < "$S27/remote_destroy_attempts.log")"
+  z6_attempts="${z6_attempts// /}"
+fi
+assert_eq "$z6_attempts" "0" "case27 must not issue zfs destroy when remote matching step fails"
+assert_eq "$(tr '\n' ' ' < "$S27/remote/backup_z6.snaps" | sed 's/ $//')" "shift-1 shift-2 shift-3" "case27 remote snapshots must remain intact"
+if printf '%s' "$err27" | grep -qiE "ALREADY_GONE|already gone"; then
+  echo "FAIL: case27 must not report ALREADY_GONE when remote matching step fails" >&2
+  exit 1
+fi
+if ! printf '%s' "$err27" | grep -qi "uncertain"; then
+  echo "FAIL: case27 expected uncertain failure to be reported" >&2
+  exit 1
+fi
+
 echo "PASS: all shift-prune tests passed"

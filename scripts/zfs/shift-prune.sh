@@ -158,7 +158,7 @@ remote_flock_cmd() {
 
 remote_destroy_flock_cmd() {
   local timeout="$1" pool="$2" dataset="$3" full="$4"
-  local inner_script='echo SHIFT_PRUNE_LOCKED; if list_out=$(zfs list -H -o name -t snapshot -d 1 "$1"); then if printf "%s\n" "$list_out" | { while IFS= read -r l; do [ "$l" = "$2" ] && exit 0; done; exit 1; }; then exec zfs destroy "$2"; fi; echo SHIFT_PRUNE_ALREADY_GONE; exit 0; fi; exit 1'
+  local inner_script='echo SHIFT_PRUNE_LOCKED; if list_out=$(zfs list -H -o name -t snapshot -d 1 "$1"); then nl=$(printf "\n.") || exit 1; nl=${nl%.}; case "$nl$list_out$nl" in *"$nl$2$nl"*) exec zfs destroy "$2" ;; esac; echo SHIFT_PRUNE_ALREADY_GONE; exit 0; fi; exit 1'
   _remote_flock_wrap "$timeout" "$pool" sh -c "$inner_script" _ "$dataset" "$full"
 }
 

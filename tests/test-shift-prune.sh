@@ -43,6 +43,14 @@ case "$cmd" in
       while IFS= read -r s; do
         [[ -n "$s" ]] && printf '%s@%s\n' "$dataset" "$s"
       done < "$snap_file"
+      # Optional: complete a delayed in-flight destroy right after list observed it
+      for late_file in "${SHIFT_TEST_STATE}/late_complete_on_list_${ds_key}_"*; do
+        [[ -e "$late_file" ]] || continue
+        late_snap="${late_file##*/late_complete_on_list_${ds_key}_}"
+        rm -f "$late_file"
+        grep -vxF "$late_snap" "$snap_file" > "${snap_file}.tmp" || true
+        mv "${snap_file}.tmp" "$snap_file"
+      done
     else
       printf '%s\n' "$dataset"
     fi
@@ -90,17 +98,19 @@ sub="$1"; shift
 
 fail_if_configured() {
   local key="$1"
+  local exit_code="${2:-255}"
+  local err_msg="${3:-ssh: connect to host example.invalid: Connection timed out}"
   local fail_file="${SHIFT_TEST_STATE}/fail_${key}"
   if [[ -f "$fail_file" ]]; then
     local remaining
     remaining="$(cat "$fail_file")"
     if [[ "$remaining" == "always" ]]; then
-      echo "ssh: connect to host example.invalid: Connection timed out" >&2
-      exit 255
+      echo "$err_msg" >&2
+      exit "$exit_code"
     elif (( remaining > 0 )); then
       printf '%s' "$((remaining - 1))" > "$fail_file"
-      echo "ssh: connect to host example.invalid: Connection timed out" >&2
-      exit 255
+      echo "$err_msg" >&2
+      exit "$exit_code"
     fi
   fi
 }
@@ -119,6 +129,14 @@ case "$sub" in
       while IFS= read -r s; do
         [[ -n "$s" ]] && printf '%s@%s\n' "$dataset" "$s"
       done < "$snap_file"
+      # Optional: complete a delayed in-flight destroy right after list observed it
+      for late_file in "${SHIFT_TEST_STATE}/late_complete_on_list_${ds_key}_"*; do
+        [[ -e "$late_file" ]] || continue
+        late_snap="${late_file##*/late_complete_on_list_${ds_key}_}"
+        rm -f "$late_file"
+        grep -vxF "$late_snap" "$snap_file" > "${snap_file}.tmp" || true
+        mv "${snap_file}.tmp" "$snap_file"
+      done
     else
       fail_if_configured "exists_${ds_key}"
       snap_file="$state_dir/${ds_key}.snaps"
@@ -147,7 +165,17 @@ case "$sub" in
       exit 255
     fi
 
-    fail_if_configured "destroy_${ds_key}"
+    # Optional: simulate ssh disconnect while remote destroy is still in flight
+    # and completes late (after the subsequent existence check).
+    delayed_file="${SHIFT_TEST_STATE}/delayed_destroy_${ds_key}_${snap}"
+    if [[ -f "$delayed_file" ]]; then
+      rm -f "$delayed_file"
+      touch "${SHIFT_TEST_STATE}/late_complete_on_list_${ds_key}_${snap}"
+      echo "ssh: connection closed while remote destroy still running" >&2
+      exit 255
+    fi
+
+    fail_if_configured "destroy_${ds_key}" 1 "cannot destroy '${target}': dataset is busy"
     grep -vxF "$snap" "$snap_file" > "${snap_file}.tmp" || true
     mv "${snap_file}.tmp" "$snap_file"
     ;;
@@ -311,6 +339,45 @@ fi
 assert_eq "$(tr '\n' ' ' < "$S6/local/tank_f.snaps" | sed 's/ $//')" "shift-1 shift-2 shift-3 shift-4" "case6 failed local destroy must stop before destroying shift-2/shift-3"
 if ! printf '%s' "$err6" | grep -qF "tank/f"; then
   echo "FAIL: case6 summary should mention failed dataset tank/f" >&2
+  exit 1
+fi
+
+# --- Test 7: SSH disconnect during in-flight destroy that completes late fails closed ---
+S7="$TMPDIR_TEST/case7"
+mkdir -p "$S7"
+setup_snaps "$S7" local "tank/g" shift-1 shift-2 shift-3
+setup_snaps "$S7" remote "backup/g" shift-1 shift-2 shift-3
+setup_snaps "$S7" local "tank/h" shift-1 shift-2
+setup_snaps "$S7" remote "backup/h" shift-1 shift-2
+touch "$S7/delayed_destroy_backup_g_shift-1"
+
+set +e
+err7=$(
+  PATH="$FAKE_BIN:$PATH" \
+  SHIFT_TEST_STATE="$S7" \
+  SHIFT_RETRY_DELAYS="0 0 0" \
+  SHIFT_REMOTE="root@backup.example.invalid" \
+  SHIFT_DATASET_MAPS="tank/g=backup/g,tank/h=backup/h" \
+  bash "$SHIFT_PRUNE" push --keep-local 1 --keep-remote 1 2>&1
+)
+rc7=$?
+set -e
+if [[ "$rc7" -eq 0 ]]; then
+  echo "FAIL: case7 expected non-zero exit when destroy completion is uncertain" >&2
+  exit 1
+fi
+g_shift1_attempts="$(grep -c '^backup/g@shift-1$' "$S7/remote_destroy_attempts.log" || true)"
+g_shift2_attempts="$(grep -c '^backup/g@shift-2$' "$S7/remote_destroy_attempts.log" || true)"
+assert_eq "$g_shift1_attempts" "1" "case7 must not issue a second destroy after ssh disconnect"
+assert_eq "$g_shift2_attempts" "0" "case7 must skip remaining snapshots of backup/g after uncertain destroy"
+assert_eq "$(tr '\n' ' ' < "$S7/remote/backup_g.snaps" | sed 's/ $//')" "shift-2 shift-3" "case7 late-completing first destroy removed shift-1 while shift-2 stayed untouched"
+assert_eq "$(tr '\n' ' ' < "$S7/remote/backup_h.snaps" | sed 's/ $//')" "shift-2" "case7 other dataset backup/h still pruned"
+if ! printf '%s' "$err7" | grep -qi "uncertain"; then
+  echo "FAIL: case7 summary should record snapshot as uncertain" >&2
+  exit 1
+fi
+if ! printf '%s' "$err7" | grep -qF "backup/g"; then
+  echo "FAIL: case7 summary should name dataset backup/g" >&2
   exit 1
 fi
 

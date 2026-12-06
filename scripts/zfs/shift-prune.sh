@@ -102,7 +102,11 @@ remote_snapshot_exists() {
   return 1
 }
 
-# Destroy a remote snapshot with retries, verifying existence before any retry.
+# Destroy a remote snapshot with retries, failing closed on ssh disconnect.
+# Return codes:
+#   0: destroyed (or confirmed already absent)
+#   1: failed after retries
+#   2: completion uncertain after ssh disconnect (do not retry; skip dataset)
 remote_destroy_snapshot() {
   local dataset="$1" snap="$2"
   local full="${dataset}@${snap}"
@@ -118,41 +122,38 @@ remote_destroy_snapshot() {
   local max_retries="${#RETRY_DELAYS[@]}"
   local rc delay exists_rc
 
-  rc=0
-  ssh -n "${SSH_ARGS[@]}" "$REMOTE" zfs destroy "$full" || rc=$?
-  if (( rc == 0 )); then
-    return 0
-  fi
-
-  while (( attempt < max_retries )); do
-    delay="${RETRY_DELAYS[$attempt]}"
-    log "Remote destroy failed for ${full} (exit ${rc}, attempt $((attempt + 1))/$((max_retries + 1))); checking existence in ${delay}s"
-    sleep "$delay"
-    attempt=$((attempt + 1))
-
-    if remote_snapshot_exists "$dataset" "$snap"; then
-      exists_rc=0
-    else
-      exists_rc=$?
-    fi
-
-    if (( exists_rc == 1 )); then
-      log "Remote ${full}: snapshot no longer exists after failed destroy; treating as destroyed"
-      return 0
-    elif (( exists_rc == 2 )); then
-      log "Remote ${full}: could not verify snapshot existence; refusing blind destroy retry"
-      rc=2
-      continue
-    fi
-
+  while true; do
     rc=0
     ssh -n "${SSH_ARGS[@]}" "$REMOTE" zfs destroy "$full" || rc=$?
     if (( rc == 0 )); then
       return 0
     fi
-  done
 
-  return "$rc"
+    # SSH exit 255 indicates a transport/connection drop where the remote
+    # `zfs destroy` may still be running. Only treat it as done if already
+    # absent; otherwise fail closed and never re-issue destroy in this run.
+    if (( rc == 255 )); then
+      if remote_snapshot_exists "$dataset" "$snap"; then
+        exists_rc=0
+      else
+        exists_rc=$?
+      fi
+      if (( exists_rc == 1 )); then
+        log "Remote ${full}: snapshot no longer exists after ssh disconnect; treating as destroyed"
+        return 0
+      fi
+      log "ERROR: Remote ${full}: ssh disconnect during destroy (exit ${rc}); completion uncertain (recording as uncertain and skipping rest of ${dataset})"
+      return 2
+    fi
+
+    if (( attempt >= max_retries )); then
+      return "$rc"
+    fi
+    delay="${RETRY_DELAYS[$attempt]}"
+    log "Remote destroy failed for ${full} (exit ${rc}, attempt $((attempt + 1))/$((max_retries + 1))); retrying in ${delay}s"
+    sleep "$delay"
+    attempt=$((attempt + 1))
+  done
 }
 
 # Returns 0 if local dataset exists, 1 if missing, 2 if local check failed.
@@ -347,10 +348,16 @@ prune_remote_dataset() {
     return 0
   fi
   log "Remote ${dataset}: pruning ${remove_count} old snapshots (keep ${keep})"
-  local i
+  local i destroy_rc
   for ((i=0; i<remove_count; i++)); do
     s="${snaps[$i]}"
-    if ! remote_destroy_snapshot "$dataset" "$s"; then
+    destroy_rc=0
+    remote_destroy_snapshot "$dataset" "$s" || destroy_rc=$?
+    if (( destroy_rc == 2 )); then
+      UNCERTAIN_SNAPSHOTS+=("${dataset}@${s}")
+      log "ERROR: Remote ${dataset}: destroy of ${dataset}@${s} is uncertain; skipping remaining snapshots for ${dataset}"
+      return 1
+    elif (( destroy_rc != 0 )); then
       log "ERROR: Remote ${dataset}: failed to destroy ${dataset}@${s}"
       return 1
     fi
@@ -402,6 +409,7 @@ if [[ -n "$SSH_OPTS" ]]; then
 fi
 
 declare -a FAILED_DATASETS=()
+declare -a UNCERTAIN_SNAPSHOTS=()
 
 NL=$'\n'
 MAP_INPUT=${DATASET_MAPS//,/$NL}
@@ -466,6 +474,10 @@ while IFS= read -r map_line; do
   fi
 
 done <<< "$MAP_INPUT"
+
+if (( ${#UNCERTAIN_SNAPSHOTS[@]} > 0 )); then
+  log "ERROR: Uncertain remote destroys (not retried; next run will re-evaluate): ${UNCERTAIN_SNAPSHOTS[*]}"
+fi
 
 if (( ${#FAILED_DATASETS[@]} > 0 )); then
   log "ERROR: Prune finished with failures for ${#FAILED_DATASETS[@]} dataset(s): ${FAILED_DATASETS[*]}"

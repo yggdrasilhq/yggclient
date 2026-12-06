@@ -57,29 +57,38 @@ run_remote_retry() {
   done
 }
 
-# Returns 0 if remote dataset exists, 1 if missing, 2 if remote check failed.
+# Returns 0 if remote dataset exists, 1 if missing, 2 if remote check failed (uncertain).
 remote_dataset_exists() {
   local dataset="$1"
   local attempt=0
   local max_retries="${#RETRY_DELAYS[@]}"
-  local err_file rc delay
+  local out_file err_file rc delay
+  local -a list_cmd=(zfs list -H -o name)
+  if [[ "$dataset" == */* ]]; then
+    list_cmd+=(-d 1 "${dataset%/*}")
+  else
+    list_cmd+=(-d 0)
+  fi
+  out_file="$(mktemp)"
   err_file="$(mktemp)"
 
   while true; do
+    : >"$out_file"
     : >"$err_file"
     rc=0
-    ssh -n "${SSH_ARGS[@]}" "$REMOTE" zfs list -H -o name "$dataset" >/dev/null 2>"$err_file" || rc=$?
+    ssh -n "${SSH_ARGS[@]}" "$REMOTE" "${list_cmd[@]}" >"$out_file" 2>"$err_file" || rc=$?
     if (( rc == 0 )); then
-      rm -f "$err_file"
-      return 0
-    fi
-    if grep -qi 'does not exist' "$err_file"; then
-      rm -f "$err_file"
+      if grep -qxF "$dataset" "$out_file"; then
+        rm -f "$out_file" "$err_file"
+        return 0
+      fi
+      rm -f "$out_file" "$err_file"
       return 1
     fi
     if (( attempt >= max_retries )); then
       cat "$err_file" >&2
-      rm -f "$err_file"
+      rm -f "$out_file" "$err_file"
+      log "ERROR: Remote dataset ${dataset}: presence uncertain after exit ${rc}"
       return 2
     fi
     delay="${RETRY_DELAYS[$attempt]}"
@@ -116,16 +125,16 @@ remote_flock_cmd() {
 }
 
 remote_destroy_flock_cmd() {
-  local timeout="$1" pool="$2" full="$3"
-  local inner_script='echo SHIFT_PRUNE_LOCKED; if err=$(zfs list -H -o name "$1" 2>&1 >/dev/null); then exec zfs destroy "$1"; fi; if printf "%s\n" "$err" | grep -qi "does not exist"; then echo SHIFT_PRUNE_ALREADY_GONE; exit 0; fi; printf "%s\n" "$err" >&2; exit 1'
-  _remote_flock_wrap "$timeout" "$pool" sh -c "$inner_script" _ "$full"
+  local timeout="$1" pool="$2" dataset="$3" full="$4"
+  local inner_script='echo SHIFT_PRUNE_LOCKED; if list_out=$(zfs list -H -o name -t snapshot -d 1 "$1"); then if printf "%s\n" "$list_out" | grep -qxF "$2"; then exec zfs destroy "$2"; fi; echo SHIFT_PRUNE_ALREADY_GONE; exit 0; fi; exit 1'
+  _remote_flock_wrap "$timeout" "$pool" sh -c "$inner_script" _ "$dataset" "$full"
 }
 
 # Returns 0 if snapshot exists, 1 if absent, 2 if remote check failed.
 remote_snapshot_exists() {
   local dataset="$1" snap="$2"
   local list_out
-  if ! list_out="$(run_remote_retry zfs list -H -t snapshot -o name -r "$dataset")"; then
+  if ! list_out="$(run_remote_retry zfs list -H -o name -t snapshot -d 1 "$dataset")"; then
     return 2
   fi
   if printf '%s\n' "$list_out" | grep -qxF "${dataset}@${snap}"; then
@@ -140,7 +149,7 @@ remote_snapshot_exists_locked() {
   local dataset="$1" snap="$2"
   local pool="${dataset%%/*}"
   local remote_cmd
-  remote_cmd="$(remote_flock_cmd "$REMOTE_LOCK_TIMEOUT" "$pool" zfs list -H -t snapshot -o name -r "$dataset")"
+  remote_cmd="$(remote_flock_cmd "$REMOTE_LOCK_TIMEOUT" "$pool" zfs list -H -o name -t snapshot -d 1 "$dataset")"
 
   local attempt=0
   local max_retries="${#RETRY_DELAYS[@]}"
@@ -189,7 +198,7 @@ remote_destroy_snapshot() {
   local full="${dataset}@${snap}"
   local pool="${dataset%%/*}"
   local remote_cmd
-  remote_cmd="$(remote_destroy_flock_cmd "$REMOTE_LOCK_TIMEOUT" "$pool" "$full")"
+  remote_cmd="$(remote_destroy_flock_cmd "$REMOTE_LOCK_TIMEOUT" "$pool" "$dataset" "$full")"
 
   if [[ "$DRY_RUN" == "1" ]]; then
     printf '[DRY-RUN] ' >&2
@@ -280,23 +289,30 @@ remote_destroy_snapshot() {
   done
 }
 
-# Returns 0 if local dataset exists, 1 if missing, 2 if local check failed.
+# Returns 0 if local dataset exists, 1 if missing, 2 if local check failed (uncertain).
 local_dataset_exists() {
   local dataset="$1"
-  local err_file rc
-  err_file="$(mktemp)"
-  rc=0
-  zfs list -H -o name "$dataset" >/dev/null 2>"$err_file" || rc=$?
-  if (( rc == 0 )); then
-    rm -f "$err_file"
-    return 0
+  local out_file err_file rc=0
+  local -a list_cmd=(zfs list -H -o name)
+  if [[ "$dataset" == */* ]]; then
+    list_cmd+=(-d 1 "${dataset%/*}")
+  else
+    list_cmd+=(-d 0)
   fi
-  if grep -qi 'does not exist' "$err_file"; then
-    rm -f "$err_file"
+  out_file="$(mktemp)"
+  err_file="$(mktemp)"
+  "${list_cmd[@]}" >"$out_file" 2>"$err_file" || rc=$?
+  if (( rc == 0 )); then
+    if grep -qxF "$dataset" "$out_file"; then
+      rm -f "$out_file" "$err_file"
+      return 0
+    fi
+    rm -f "$out_file" "$err_file"
     return 1
   fi
   cat "$err_file" >&2
-  rm -f "$err_file"
+  rm -f "$out_file" "$err_file"
+  log "ERROR: Local dataset ${dataset}: presence uncertain after exit ${rc}"
   return 2
 }
 
@@ -401,7 +417,7 @@ prune_local_dataset() {
     log "Local ${dataset}: dataset missing, skipping"
     return 0
   elif (( exists_rc != 0 )); then
-    log "ERROR: Local ${dataset}: failed to check dataset existence"
+    log "ERROR: Local ${dataset}: dataset presence uncertain; skipping prune"
     return 1
   fi
 
@@ -448,7 +464,7 @@ prune_remote_dataset() {
     log "Remote ${dataset}: dataset missing, skipping"
     return 0
   elif (( exists_rc != 0 )); then
-    log "ERROR: Remote ${dataset}: failed to check dataset existence"
+    log "ERROR: Remote ${dataset}: dataset presence uncertain; skipping prune"
     return 1
   fi
 
@@ -556,7 +572,7 @@ while IFS= read -r map_line; do
     local_anchor=""
     if [[ "$PRUNE_LOCAL" == "1" ]]; then
       if ! local_anchor="$(newest_snap_remote "$remote_ds")"; then
-        log "ERROR: Skipping local prune for ${local_ds} because remote destination ${remote_ds} could not be queried"
+        log "ERROR: Skipping local prune for ${local_ds} because remote destination ${remote_ds} presence is uncertain (could not be queried)"
         FAILED_DATASETS+=("$local_ds")
         local_anchor="__SKIP__"
       fi
@@ -579,7 +595,7 @@ while IFS= read -r map_line; do
     remote_anchor=""
     if [[ "$PRUNE_REMOTE" == "1" ]]; then
       if ! remote_anchor="$(newest_snap_local "$local_ds")"; then
-        log "ERROR: Skipping remote prune for ${remote_ds} because local destination ${local_ds} could not be queried"
+        log "ERROR: Skipping remote prune for ${remote_ds} because local destination ${local_ds} presence is uncertain (could not be queried)"
         FAILED_DATASETS+=("$remote_ds")
         remote_anchor="__SKIP__"
       fi

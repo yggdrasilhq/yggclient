@@ -28,18 +28,11 @@ case "$cmd" in
         echo "cannot list snapshots on '$dataset': I/O error" >&2
         exit 1
       fi
-    else
-      if [[ -f "${SHIFT_TEST_STATE}/fail_local_exists_${ds_key}" ]]; then
-        echo "cannot open '$dataset': I/O error" >&2
+      snap_file="$state_dir/${ds_key}.snaps"
+      if [[ ! -f "$snap_file" ]]; then
+        echo "cannot open '$dataset': dataset does not exist" >&2
         exit 1
       fi
-    fi
-    snap_file="$state_dir/${ds_key}.snaps"
-    if [[ ! -f "$snap_file" ]]; then
-      echo "cannot open '$dataset': dataset does not exist" >&2
-      exit 1
-    fi
-    if [[ "$*" == *"-t snapshot"* ]]; then
       while IFS= read -r s; do
         [[ -n "$s" ]] && printf '%s@%s\n' "$dataset" "$s"
       done < "$snap_file"
@@ -51,7 +44,37 @@ case "$cmd" in
         grep -vxF "$late_snap" "$snap_file" > "${snap_file}.tmp" || true
         mv "${snap_file}.tmp" "$snap_file"
       done
+    elif [[ "$*" == *"-d 1"* ]]; then
+      if [[ -f "${SHIFT_TEST_STATE}/fail_local_exists_${ds_key}" ]]; then
+        echo "cannot open '$dataset': I/O error" >&2
+        exit 1
+      fi
+      if [[ ! -f "$state_dir/${ds_key}.snaps" ]] && [[ ! -f "$state_dir/${ds_key}.pool" ]] && ! compgen -G "$state_dir/${ds_key}_*.snaps" >/dev/null; then
+        echo "cannot open '$dataset': dataset does not exist" >&2
+        exit 1
+      fi
+      [[ -f "$state_dir/${ds_key}.snaps" ]] && printf '%s\n' "$dataset"
+      for f in "$state_dir/${ds_key}_"*.snaps; do
+        [[ -e "$f" ]] || continue
+        child="${f##*/${ds_key}_}"
+        child="${child%.snaps}"
+        [[ "$child" != *_* ]] && printf '%s/%s\n' "$dataset" "$child"
+      done
+    elif [[ "$*" == *"-d 0"* ]]; then
+      for f in "$state_dir/"*.pool; do
+        [[ -e "$f" ]] || continue
+        printf '%s\n' "${f##*/}" | sed 's/\.pool$//'
+      done
     else
+      if [[ -f "${SHIFT_TEST_STATE}/fail_local_exists_${ds_key}" ]]; then
+        echo "cannot open '$dataset': I/O error" >&2
+        exit 1
+      fi
+      snap_file="$state_dir/${ds_key}.snaps"
+      if [[ ! -f "$snap_file" ]]; then
+        echo "cannot open '$dataset': dataset does not exist" >&2
+        exit 1
+      fi
       printf '%s\n' "$dataset"
     fi
     ;;
@@ -122,18 +145,22 @@ fail_if_configured() {
   local err_msg="${3:-ssh: connect to host example.invalid: Connection timed out}"
   local fail_file="${SHIFT_TEST_STATE}/fail_${key}"
   local rc_file="${SHIFT_TEST_STATE}/fail_rc_${key}"
+  local msg_file="${SHIFT_TEST_STATE}/fail_msg_${key}"
   if [[ -f "$rc_file" ]]; then
     exit_code="$(cat "$rc_file")"
+  fi
+  if [[ -f "$msg_file" ]]; then
+    err_msg="$(cat "$msg_file")"
   fi
   if [[ -f "$fail_file" ]]; then
     local remaining
     remaining="$(cat "$fail_file")"
     if [[ "$remaining" == "always" ]]; then
-      echo "$err_msg" >&2
+      printf '%b\n' "$err_msg" >&2
       exit "$exit_code"
     elif (( remaining > 0 )); then
       printf '%s' "$((remaining - 1))" > "$fail_file"
-      echo "$err_msg" >&2
+      printf '%b\n' "$err_msg" >&2
       exit "$exit_code"
     fi
   fi
@@ -144,6 +171,9 @@ case "$sub" in
     dataset="${*: -1}"
     ds_key="${dataset//\//_}"
     if [[ "$*" == *"-t snapshot"* ]]; then
+      if [[ "$*" == *"-d 1"* ]]; then
+        fail_if_configured "snap_exists_${ds_key}" 1 "cannot open '${dataset}': I/O error"
+      fi
       fail_if_configured "list_${ds_key}"
       snap_file="$state_dir/${ds_key}.snaps"
       if [[ ! -f "$snap_file" ]]; then
@@ -174,6 +204,25 @@ case "$sub" in
           exit 1
         fi
         printf '%s\n' "$target"
+      elif [[ "$*" == *"-d 1"* ]]; then
+        fail_if_configured "exists_${ds_key}"
+        if [[ ! -f "$state_dir/${ds_key}.snaps" ]] && [[ ! -f "$state_dir/${ds_key}.pool" ]] && ! compgen -G "$state_dir/${ds_key}_*.snaps" >/dev/null; then
+          echo "cannot open '$dataset': dataset does not exist" >&2
+          exit 1
+        fi
+        [[ -f "$state_dir/${ds_key}.snaps" ]] && printf '%s\n' "$dataset"
+        for f in "$state_dir/${ds_key}_"*.snaps; do
+          [[ -e "$f" ]] || continue
+          child="${f##*/${ds_key}_}"
+          child="${child%.snaps}"
+          [[ "$child" != *_* ]] && printf '%s/%s\n' "$dataset" "$child"
+        done
+      elif [[ "$*" == *"-d 0"* ]]; then
+        fail_if_configured "exists_root"
+        for f in "$state_dir/"*.pool; do
+          [[ -e "$f" ]] || continue
+          printf '%s\n' "${f##*/}" | sed 's/\.pool$//'
+        done
       else
         fail_if_configured "exists_${ds_key}"
         snap_file="$state_dir/${ds_key}.snaps"
@@ -252,6 +301,20 @@ while [[ \$# -gt 0 ]]; do
   esac
 done
 
+if [[ -f "\${SHIFT_TEST_STATE}/fail_ssh" ]]; then
+  remaining="\$(cat "\${SHIFT_TEST_STATE}/fail_ssh")"
+  ssh_rc="\$(cat "\${SHIFT_TEST_STATE}/fail_ssh_rc" 2>/dev/null || echo 255)"
+  ssh_msg="\$(cat "\${SHIFT_TEST_STATE}/fail_ssh_msg" 2>/dev/null || echo "ssh: connect to host example.invalid: Connection refused")"
+  if [[ "\$remaining" == "always" ]]; then
+    printf '%b\n' "\$ssh_msg" >&2
+    exit "\$ssh_rc"
+  elif (( remaining > 0 )); then
+    printf '%s' "\$((remaining - 1))" > "\${SHIFT_TEST_STATE}/fail_ssh"
+    printf '%b\n' "\$ssh_msg" >&2
+    exit "\$ssh_rc"
+  fi
+fi
+
 export PATH="$REMOTE_FAKE_BIN:\$PATH"
 if [[ \$# -eq 1 && "\$1" != zfs* ]]; then
   remote_cmd="\${1//\\/run\\/lock/\${SHIFT_TEST_STATE}/run_lock}"
@@ -266,6 +329,15 @@ setup_snaps() {
   shift 3
   mkdir -p "$state/$side" "$state/run_lock"
   printf '%s\n' "$@" > "$state/$side/${ds//\//_}.snaps"
+  if [[ "$ds" == */* ]]; then
+    : > "$state/$side/${ds%%/*}.pool"
+  fi
+}
+
+setup_pool() {
+  local state="$1" side="$2" pool="$3"
+  mkdir -p "$state/$side" "$state/run_lock"
+  : > "$state/$side/${pool}.pool"
 }
 
 assert_eq() {
@@ -307,7 +379,7 @@ setup_snaps "$S2" local "tank/a" shift-1 shift-2 shift-3
 setup_snaps "$S2" remote "backup/a" shift-1 shift-2 shift-3
 setup_snaps "$S2" local "tank/b" shift-1 shift-2 shift-3
 setup_snaps "$S2" remote "backup/b" shift-1 shift-2 shift-3
-printf 'always' > "$S2/fail_exists_backup_a"
+printf 'always' > "$S2/fail_list_backup_a"
 
 set +e
 err2=$(
@@ -777,5 +849,95 @@ if printf '%s' "$err16" | grep -qi "already gone"; then
   exit 1
 fi
 assert_eq "$(tr '\n' ' ' < "$S16/remote/backup_t.snaps" | sed 's/ $//')" "shift-1 shift-2 shift-3" "case16 remote snapshots left intact"
+
+# --- Test 17: Unrelated error containing 'does not exist' under the lock -> no destroy, uncertain ---
+S17="$TMPDIR_TEST/case17"
+mkdir -p "$S17"
+setup_snaps "$S17" local "tank/u" shift-1 shift-2 shift-3
+setup_snaps "$S17" remote "backup/u" shift-1 shift-2 shift-3
+printf 'always' > "$S17/fail_snap_exists_backup_u"
+printf '%s' "cannot open 'backup/u': auxiliary plugin does not exist" > "$S17/fail_msg_snap_exists_backup_u"
+
+set +e
+err17=$(
+  PATH="$FAKE_BIN:$PATH" \
+  SHIFT_TEST_STATE="$S17" \
+  SHIFT_RETRY_DELAYS="0 0" \
+  SHIFT_REMOTE_LOCK_TIMEOUT="1" \
+  SHIFT_REMOTE="root@backup.example.invalid" \
+  SHIFT_DATASET_MAPS="tank/u=backup/u" \
+  bash "$SHIFT_PRUNE" push --keep-local 1 --keep-remote 1 2>&1
+)
+rc17=$?
+set -e
+if [[ "$rc17" -eq 0 ]]; then
+  echo "FAIL: case17 expected non-zero exit when locked listing errors with 'does not exist'" >&2
+  exit 1
+fi
+u_attempts_17=0
+if [[ -f "$S17/remote_destroy_attempts.log" ]]; then
+  u_attempts_17="$(wc -l < "$S17/remote_destroy_attempts.log")"
+  u_attempts_17="${u_attempts_17// /}"
+fi
+assert_eq "$u_attempts_17" "0" "case17 locked listing error containing 'does not exist' must not invoke zfs destroy"
+if ! printf '%s' "$err17" | grep -qi "uncertain"; then
+  echo "FAIL: case17 locked listing error containing 'does not exist' must be reported uncertain" >&2
+  exit 1
+fi
+if printf '%s' "$err17" | grep -qi "already gone"; then
+  echo "FAIL: case17 locked listing error containing 'does not exist' must not report already gone" >&2
+  exit 1
+fi
+assert_eq "$(tr '\n' ' ' < "$S17/remote/backup_u.snaps" | sed 's/ $//')" "shift-1 shift-2 shift-3" "case17 remote snapshots left intact"
+
+# --- Test 18: SSH failure (exit 255) with 'does not exist' in stderr in push mode -> local source NOT pruned, uncertain ---
+S18="$TMPDIR_TEST/case18"
+mkdir -p "$S18"
+setup_snaps "$S18" local "tank/v" shift-1 shift-2 shift-3
+setup_snaps "$S18" remote "backup/v" shift-1 shift-2 shift-3
+printf 'always' > "$S18/fail_ssh"
+printf '255' > "$S18/fail_ssh_rc"
+printf '%s' 'Warning: Identity file /nonexistent/id_ed25519 does not exist\nssh: connect to host backup.example.invalid: Connection refused' > "$S18/fail_ssh_msg"
+
+set +e
+err18=$(
+  PATH="$FAKE_BIN:$PATH" \
+  SHIFT_TEST_STATE="$S18" \
+  SHIFT_RETRY_DELAYS="0 0" \
+  SHIFT_REMOTE="root@backup.example.invalid" \
+  SHIFT_DATASET_MAPS="tank/v=backup/v" \
+  bash "$SHIFT_PRUNE" push --keep-local 1 --keep-remote 1 2>&1
+)
+rc18=$?
+set -e
+if [[ "$rc18" -eq 0 ]]; then
+  echo "FAIL: case18 expected non-zero exit when ssh fails with 'does not exist'" >&2
+  exit 1
+fi
+assert_eq "$(tr '\n' ' ' < "$S18/local/tank_v.snaps" | sed 's/ $//')" "shift-1 shift-2 shift-3" "case18 local source must NOT be pruned when remote ssh fails"
+if ! printf '%s' "$err18" | grep -qi "uncertain"; then
+  echo "FAIL: case18 ssh failure with 'does not exist' must be reported uncertain" >&2
+  exit 1
+fi
+
+# --- Test 19: Genuine absence via successful parent listing -> push mode prunes local source and skips missing remote ---
+S19="$TMPDIR_TEST/case19"
+mkdir -p "$S19"
+setup_snaps "$S19" local "tank/w" shift-1 shift-2 shift-3
+setup_pool "$S19" remote "backup"
+
+out19=$(
+  PATH="$FAKE_BIN:$PATH" \
+  SHIFT_TEST_STATE="$S19" \
+  SHIFT_RETRY_DELAYS="0 0" \
+  SHIFT_REMOTE="root@backup.example.invalid" \
+  SHIFT_DATASET_MAPS="tank/w=backup/w" \
+  bash "$SHIFT_PRUNE" push --keep-local 1 --keep-remote 1 2>&1
+)
+assert_eq "$(tr '\n' ' ' < "$S19/local/tank_w.snaps" | sed 's/ $//')" "shift-3" "case19 local source pruned when remote destination is genuinely absent"
+if ! printf '%s' "$out19" | grep -qi "dataset missing, skipping"; then
+  echo "FAIL: case19 expected missing remote dataset to be skipped" >&2
+  exit 1
+fi
 
 echo "PASS: all shift-prune tests passed"

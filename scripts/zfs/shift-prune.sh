@@ -26,47 +26,223 @@ run_cmd() {
   "$@"
 }
 
-# Newest shift-* snapshot on a dataset, local or remote ("": none).
-newest_shift_snap_local() {
-  zfs list -H -t snapshot -o name -s creation -d1 "$1" 2>/dev/null \
-    | awk -F'@' -v ds="$1" -v p="$SNAPSHOT_PREFIX" '$1==ds && index($2,p"-")==1 {last=$2} END{print last}'
+# Execute a remote command via ssh with retries and backoff.
+# Outputs stdout of the successful attempt to stdout.
+run_remote_retry() {
+  local attempt=0
+  local max_retries="${#RETRY_DELAYS[@]}"
+  local out_file err_file rc delay
+  out_file="$(mktemp)"
+  err_file="$(mktemp)"
+
+  while true; do
+    : >"$out_file"
+    : >"$err_file"
+    rc=0
+    ssh -n "${SSH_ARGS[@]}" "$REMOTE" "$@" >"$out_file" 2>"$err_file" || rc=$?
+    if (( rc == 0 )); then
+      cat "$out_file"
+      rm -f "$out_file" "$err_file"
+      return 0
+    fi
+    if (( attempt >= max_retries )); then
+      cat "$err_file" >&2
+      rm -f "$out_file" "$err_file"
+      return "$rc"
+    fi
+    delay="${RETRY_DELAYS[$attempt]}"
+    log "Remote command failed (exit ${rc}, attempt $((attempt + 1))/$((max_retries + 1))); retrying in ${delay}s: $*"
+    sleep "$delay"
+    attempt=$((attempt + 1))
+  done
 }
 
-newest_shift_snap_remote() {
-  ssh -n "${SSH_ARGS[@]}" "$REMOTE" zfs list -H -t snapshot -o name -s creation -d1 "$1" 2>/dev/null \
-    | awk -F'@' -v ds="$1" -v p="$SNAPSHOT_PREFIX" '$1==ds && index($2,p"-")==1 {last=$2} END{print last}'
+# Returns 0 if remote dataset exists, 1 if missing, 2 if remote check failed.
+remote_dataset_exists() {
+  local dataset="$1"
+  local attempt=0
+  local max_retries="${#RETRY_DELAYS[@]}"
+  local err_file rc delay
+  err_file="$(mktemp)"
+
+  while true; do
+    : >"$err_file"
+    rc=0
+    ssh -n "${SSH_ARGS[@]}" "$REMOTE" zfs list -H -o name "$dataset" >/dev/null 2>"$err_file" || rc=$?
+    if (( rc == 0 )); then
+      rm -f "$err_file"
+      return 0
+    fi
+    if grep -qi 'does not exist' "$err_file"; then
+      rm -f "$err_file"
+      return 1
+    fi
+    if (( attempt >= max_retries )); then
+      cat "$err_file" >&2
+      rm -f "$err_file"
+      return 2
+    fi
+    delay="${RETRY_DELAYS[$attempt]}"
+    log "Remote dataset check failed for ${dataset} (exit ${rc}, attempt $((attempt + 1))/$((max_retries + 1))); retrying in ${delay}s"
+    sleep "$delay"
+    attempt=$((attempt + 1))
+  done
+}
+
+# Returns 0 if snapshot exists, 1 if absent, 2 if remote check failed.
+remote_snapshot_exists() {
+  local dataset="$1" snap="$2"
+  local list_out
+  if ! list_out="$(run_remote_retry zfs list -H -t snapshot -o name -r "$dataset")"; then
+    return 2
+  fi
+  if printf '%s\n' "$list_out" | grep -qxF "${dataset}@${snap}"; then
+    return 0
+  fi
+  return 1
+}
+
+# Destroy a remote snapshot with retries, verifying existence before any retry.
+remote_destroy_snapshot() {
+  local dataset="$1" snap="$2"
+  local full="${dataset}@${snap}"
+
+  if [[ "$DRY_RUN" == "1" ]]; then
+    printf '[DRY-RUN] ' >&2
+    printf '%q ' ssh -n "${SSH_ARGS[@]}" "$REMOTE" zfs destroy "$full" >&2
+    printf '\n' >&2
+    return 0
+  fi
+
+  local attempt=0
+  local max_retries="${#RETRY_DELAYS[@]}"
+  local rc delay exists_rc
+
+  rc=0
+  ssh -n "${SSH_ARGS[@]}" "$REMOTE" zfs destroy "$full" || rc=$?
+  if (( rc == 0 )); then
+    return 0
+  fi
+
+  while (( attempt < max_retries )); do
+    delay="${RETRY_DELAYS[$attempt]}"
+    log "Remote destroy failed for ${full} (exit ${rc}, attempt $((attempt + 1))/$((max_retries + 1))); checking existence in ${delay}s"
+    sleep "$delay"
+    attempt=$((attempt + 1))
+
+    if remote_snapshot_exists "$dataset" "$snap"; then
+      exists_rc=0
+    else
+      exists_rc=$?
+    fi
+
+    if (( exists_rc == 1 )); then
+      log "Remote ${full}: snapshot no longer exists after failed destroy; treating as destroyed"
+      return 0
+    elif (( exists_rc == 2 )); then
+      log "Remote ${full}: could not verify snapshot existence; refusing blind destroy retry"
+      rc=2
+      continue
+    fi
+
+    rc=0
+    ssh -n "${SSH_ARGS[@]}" "$REMOTE" zfs destroy "$full" || rc=$?
+    if (( rc == 0 )); then
+      return 0
+    fi
+  done
+
+  return "$rc"
+}
+
+list_prefixed_snaps_local() {
+  local dataset="$1"
+  zfs list -H -t snapshot -o name -s creation -r "$dataset" \
+    | awk -F'@' -v ds="$dataset" -v p="$SNAPSHOT_PREFIX" '$1==ds && index($2,p"-")==1 {print $2}'
+}
+
+list_prefixed_snaps_remote() {
+  local dataset="$1"
+  local raw
+  raw="$(run_remote_retry zfs list -H -t snapshot -o name -s creation -r "$dataset")" || return $?
+  printf '%s\n' "$raw" \
+    | awk -F'@' -v ds="$dataset" -v p="$SNAPSHOT_PREFIX" '$1==ds && index($2,p"-")==1 {print $2}'
+}
+
+newest_snap_local() {
+  local dataset="$1"
+  local -a snaps=()
+  if ! zfs list -H -o name "$dataset" >/dev/null 2>&1; then
+    return 0
+  fi
+  mapfile -t snaps < <(list_prefixed_snaps_local "$dataset")
+  if (( ${#snaps[@]} > 0 )); then
+    printf '%s\n' "${snaps[-1]}"
+  fi
+}
+
+newest_snap_remote() {
+  local dataset="$1"
+  local exists_rc
+  if remote_dataset_exists "$dataset"; then
+    exists_rc=0
+  else
+    exists_rc=$?
+  fi
+  if (( exists_rc == 1 )); then
+    return 0
+  elif (( exists_rc != 0 )); then
+    return 1
+  fi
+  local -a snaps=()
+  local snap_out
+  if ! snap_out="$(list_prefixed_snaps_remote "$dataset")"; then
+    return 1
+  fi
+  if [[ -n "$snap_out" ]]; then
+    mapfile -t snaps <<< "$snap_out"
+  fi
+  if (( ${#snaps[@]} > 0 )); then
+    printf '%s\n' "${snaps[-1]}"
+  fi
+}
+
+cap_remove_count_by_anchor() {
+  local remove_count="$1" anchor="$2"
+  shift 2
+  local -a snaps=("$@")
+  [[ -z "$anchor" ]] && { printf '%s\n' "$remove_count"; return 0; }
+  local i
+  for ((i=0; i<${#snaps[@]}; i++)); do
+    if [[ "${snaps[$i]}" == "$anchor" ]]; then
+      if (( remove_count > i )); then
+        log "Capping prune count from ${remove_count} to ${i} to preserve destination's newest snapshot (${anchor})"
+        remove_count="$i"
+      fi
+      break
+    fi
+  done
+  printf '%s\n' "$remove_count"
 }
 
 prune_local_dataset() {
-  local dataset="$1" keep="$2" floor="${3:-}"
+  local dataset="$1" keep="$2" dest_anchor="${3:-}"
   local -a snaps=()
   local s
   if ! zfs list -H -o name "$dataset" >/dev/null 2>&1; then
     log "Local ${dataset}: dataset missing, skipping"
     return 0
   fi
-  mapfile -t snaps < <(zfs list -H -t snapshot -o name -s creation -r "$dataset" | awk -F'@' -v ds="$dataset" -v p="$SNAPSHOT_PREFIX" '$1==ds && index($2,p"-")==1 {print $2}')
+  mapfile -t snaps < <(list_prefixed_snaps_local "$dataset")
   local count="${#snaps[@]}"
   if (( count <= keep )); then
     log "Local ${dataset}: ${count} snapshots <= keep(${keep}), nothing to prune"
     return 0
   fi
   local remove_count=$((count - keep))
-  # Never prune at-or-past the newest snapshot the destination still holds:
-  # deleting the remote's incremental base is what turns one missed sync into
-  # a full re-send (the Sep->Oct jojo->manin home stall).
-  if [[ -n "$floor" ]]; then
-    local fi_ floor_idx=-1
-    for fi_ in "${!snaps[@]}"; do
-      [[ "${snaps[$fi_]}" == "$floor" ]] && floor_idx=$fi_
-    done
-    if (( floor_idx >= 0 && remove_count > floor_idx )); then
-      log "Local ${dataset}: capping prune at remote base ${floor} (wanted ${remove_count}, capping at ${floor_idx})"
-      remove_count=$floor_idx
-    fi
-  fi
+  remove_count="$(cap_remove_count_by_anchor "$remove_count" "$dest_anchor" "${snaps[@]}")"
   if (( remove_count <= 0 )); then
-    log "Local ${dataset}: nothing to prune after base cap"
+    log "Local ${dataset}: nothing to prune after preserving destination anchor"
     return 0
   fi
   log "Local ${dataset}: pruning ${remove_count} old snapshots (keep ${keep})"
@@ -78,44 +254,48 @@ prune_local_dataset() {
 }
 
 prune_remote_dataset() {
-  local dataset="$1" keep="$2" floor="${3:-}"
+  local dataset="$1" keep="$2" dest_anchor="${3:-}"
   local -a snaps=()
-  local s
-  if ! ssh -n "${SSH_ARGS[@]}" "$REMOTE" zfs list -H -o name "$dataset" >/dev/null 2>&1; then
+  local s exists_rc
+  if remote_dataset_exists "$dataset"; then
+    exists_rc=0
+  else
+    exists_rc=$?
+  fi
+  if (( exists_rc == 1 )); then
     log "Remote ${dataset}: dataset missing, skipping"
     return 0
+  elif (( exists_rc != 0 )); then
+    log "ERROR: Remote ${dataset}: failed to check dataset existence"
+    return 1
   fi
-  mapfile -t snaps < <(ssh -n "${SSH_ARGS[@]}" "$REMOTE" zfs list -H -t snapshot -o name -s creation -r "$dataset" | awk -F'@' -v ds="$dataset" -v p="$SNAPSHOT_PREFIX" '$1==ds && index($2,p"-")==1 {print $2}')
+
+  local snap_out
+  if ! snap_out="$(list_prefixed_snaps_remote "$dataset")"; then
+    log "ERROR: Remote ${dataset}: failed to list snapshots"
+    return 1
+  fi
+  if [[ -n "$snap_out" ]]; then
+    mapfile -t snaps <<< "$snap_out"
+  fi
   local count="${#snaps[@]}"
   if (( count <= keep )); then
     log "Remote ${dataset}: ${count} snapshots <= keep(${keep}), nothing to prune"
     return 0
   fi
   local remove_count=$((count - keep))
-  if [[ -n "$floor" ]]; then
-    local fi_ floor_idx=-1
-    for fi_ in "${!snaps[@]}"; do
-      [[ "${snaps[$fi_]}" == "$floor" ]] && floor_idx=$fi_
-    done
-    if (( floor_idx >= 0 && remove_count > floor_idx )); then
-      log "Remote ${dataset}: capping prune at local base ${floor} (wanted ${remove_count}, capping at ${floor_idx})"
-      remove_count=$floor_idx
-    fi
-  fi
+  remove_count="$(cap_remove_count_by_anchor "$remove_count" "$dest_anchor" "${snaps[@]}")"
   if (( remove_count <= 0 )); then
-    log "Remote ${dataset}: nothing to prune after base cap"
+    log "Remote ${dataset}: nothing to prune after preserving destination anchor"
     return 0
   fi
   log "Remote ${dataset}: pruning ${remove_count} old snapshots (keep ${keep})"
   local i
   for ((i=0; i<remove_count; i++)); do
     s="${snaps[$i]}"
-    if [[ "$DRY_RUN" == "1" ]]; then
-      printf '[DRY-RUN] ' >&2
-      printf '%q ' ssh -n "${SSH_ARGS[@]}" "$REMOTE" zfs destroy "${dataset}@${s}" >&2
-      printf '\n' >&2
-    else
-      ssh -n "${SSH_ARGS[@]}" "$REMOTE" zfs destroy "${dataset}@${s}"
+    if ! remote_destroy_snapshot "$dataset" "$s"; then
+      log "ERROR: Remote ${dataset}: failed to destroy ${dataset}@${s}"
+      return 1
     fi
   done
 }
@@ -133,6 +313,9 @@ PRUNE_KEEP_REMOTE="${SHIFT_PRUNE_KEEP_REMOTE:-48}"
 PRUNE_LOCAL="${SHIFT_PRUNE_LOCAL:-1}"
 PRUNE_REMOTE="${SHIFT_PRUNE_REMOTE:-1}"
 DRY_RUN="${SHIFT_DRY_RUN:-0}"
+RETRY_DELAYS_STR="${SHIFT_RETRY_DELAYS:-2 5 10}"
+
+read -r -a RETRY_DELAYS <<< "$RETRY_DELAYS_STR"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -161,6 +344,8 @@ if [[ -n "$SSH_OPTS" ]]; then
   read -r -a SSH_ARGS <<< "$SSH_OPTS"
 fi
 
+declare -a FAILED_DATASETS=()
+
 NL=$'\n'
 MAP_INPUT=${DATASET_MAPS//,/$NL}
 while IFS= read -r map_line; do
@@ -178,16 +363,52 @@ while IFS= read -r map_line; do
   if [[ "$ACTION" == "push" ]]; then
     local_ds="$src"
     remote_ds="$dst"
-    # Source side never prunes past the destination's newest received snapshot.
-    [[ "$PRUNE_LOCAL" == "1" ]] && prune_local_dataset "$local_ds" "$PRUNE_KEEP_LOCAL" "$(newest_shift_snap_remote "$remote_ds")"
-    [[ "$PRUNE_REMOTE" == "1" ]] && prune_remote_dataset "$remote_ds" "$PRUNE_KEEP_REMOTE"
+    local_anchor=""
+    if [[ "$PRUNE_LOCAL" == "1" ]]; then
+      if ! local_anchor="$(newest_snap_remote "$remote_ds")"; then
+        log "ERROR: Skipping local prune for ${local_ds} because remote destination ${remote_ds} could not be queried"
+        FAILED_DATASETS+=("$local_ds")
+        local_anchor="__SKIP__"
+      fi
+    fi
+    if [[ "$PRUNE_LOCAL" == "1" && "$local_anchor" != "__SKIP__" ]]; then
+      if ! prune_local_dataset "$local_ds" "$PRUNE_KEEP_LOCAL" "$local_anchor"; then
+        log "ERROR: Local prune failed for ${local_ds}"
+        FAILED_DATASETS+=("$local_ds")
+      fi
+    fi
+    if [[ "$PRUNE_REMOTE" == "1" ]]; then
+      if ! prune_remote_dataset "$remote_ds" "$PRUNE_KEEP_REMOTE"; then
+        log "ERROR: Remote prune failed for ${remote_ds}"
+        FAILED_DATASETS+=("$remote_ds")
+      fi
+    fi
   else
     local_ds="$dst"
     remote_ds="$src"
-    [[ "$PRUNE_LOCAL" == "1" ]] && prune_local_dataset "$local_ds" "$PRUNE_KEEP_LOCAL"
-    [[ "$PRUNE_REMOTE" == "1" ]] && prune_remote_dataset "$remote_ds" "$PRUNE_KEEP_REMOTE" "$(newest_shift_snap_local "$local_ds")"
+    remote_anchor=""
+    if [[ "$PRUNE_REMOTE" == "1" ]]; then
+      remote_anchor="$(newest_snap_local "$local_ds")"
+    fi
+    if [[ "$PRUNE_LOCAL" == "1" ]]; then
+      if ! prune_local_dataset "$local_ds" "$PRUNE_KEEP_LOCAL"; then
+        log "ERROR: Local prune failed for ${local_ds}"
+        FAILED_DATASETS+=("$local_ds")
+      fi
+    fi
+    if [[ "$PRUNE_REMOTE" == "1" ]]; then
+      if ! prune_remote_dataset "$remote_ds" "$PRUNE_KEEP_REMOTE" "$remote_anchor"; then
+        log "ERROR: Remote prune failed for ${remote_ds}"
+        FAILED_DATASETS+=("$remote_ds")
+      fi
+    fi
   fi
 
 done <<< "$MAP_INPUT"
+
+if (( ${#FAILED_DATASETS[@]} > 0 )); then
+  log "ERROR: Prune finished with failures for ${#FAILED_DATASETS[@]} dataset(s): ${FAILED_DATASETS[*]}"
+  exit 1
+fi
 
 log "Prune complete"

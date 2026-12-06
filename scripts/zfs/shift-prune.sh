@@ -155,9 +155,31 @@ remote_destroy_snapshot() {
   return "$rc"
 }
 
+# Returns 0 if local dataset exists, 1 if missing, 2 if local check failed.
+local_dataset_exists() {
+  local dataset="$1"
+  local err_file rc
+  err_file="$(mktemp)"
+  rc=0
+  zfs list -H -o name "$dataset" >/dev/null 2>"$err_file" || rc=$?
+  if (( rc == 0 )); then
+    rm -f "$err_file"
+    return 0
+  fi
+  if grep -qi 'does not exist' "$err_file"; then
+    rm -f "$err_file"
+    return 1
+  fi
+  cat "$err_file" >&2
+  rm -f "$err_file"
+  return 2
+}
+
 list_prefixed_snaps_local() {
   local dataset="$1"
-  zfs list -H -t snapshot -o name -s creation -r "$dataset" \
+  local raw
+  raw="$(zfs list -H -t snapshot -o name -s creation -r "$dataset")" || return $?
+  printf '%s\n' "$raw" \
     | awk -F'@' -v ds="$dataset" -v p="$SNAPSHOT_PREFIX" '$1==ds && index($2,p"-")==1 {print $2}'
 }
 
@@ -171,11 +193,25 @@ list_prefixed_snaps_remote() {
 
 newest_snap_local() {
   local dataset="$1"
-  local -a snaps=()
-  if ! zfs list -H -o name "$dataset" >/dev/null 2>&1; then
-    return 0
+  local exists_rc
+  if local_dataset_exists "$dataset"; then
+    exists_rc=0
+  else
+    exists_rc=$?
   fi
-  mapfile -t snaps < <(list_prefixed_snaps_local "$dataset")
+  if (( exists_rc == 1 )); then
+    return 0
+  elif (( exists_rc != 0 )); then
+    return 1
+  fi
+  local -a snaps=()
+  local snap_out
+  if ! snap_out="$(list_prefixed_snaps_local "$dataset")"; then
+    return 1
+  fi
+  if [[ -n "$snap_out" ]]; then
+    mapfile -t snaps <<< "$snap_out"
+  fi
   if (( ${#snaps[@]} > 0 )); then
     printf '%s\n' "${snaps[-1]}"
   fi
@@ -219,21 +255,39 @@ cap_remove_count_by_anchor() {
         log "Capping prune count from ${remove_count} to ${i} to preserve destination's newest snapshot (${anchor})"
         remove_count="$i"
       fi
-      break
+      printf '%s\n' "$remove_count"
+      return 0
     fi
   done
-  printf '%s\n' "$remove_count"
+  log "WARNING: Destination anchor (${anchor}) not found in source snapshot list; refusing to prune"
+  printf '0\n'
 }
 
 prune_local_dataset() {
   local dataset="$1" keep="$2" dest_anchor="${3:-}"
   local -a snaps=()
-  local s
-  if ! zfs list -H -o name "$dataset" >/dev/null 2>&1; then
+  local s exists_rc
+  if local_dataset_exists "$dataset"; then
+    exists_rc=0
+  else
+    exists_rc=$?
+  fi
+  if (( exists_rc == 1 )); then
     log "Local ${dataset}: dataset missing, skipping"
     return 0
+  elif (( exists_rc != 0 )); then
+    log "ERROR: Local ${dataset}: failed to check dataset existence"
+    return 1
   fi
-  mapfile -t snaps < <(list_prefixed_snaps_local "$dataset")
+
+  local snap_out
+  if ! snap_out="$(list_prefixed_snaps_local "$dataset")"; then
+    log "ERROR: Local ${dataset}: failed to list snapshots"
+    return 1
+  fi
+  if [[ -n "$snap_out" ]]; then
+    mapfile -t snaps <<< "$snap_out"
+  fi
   local count="${#snaps[@]}"
   if (( count <= keep )); then
     log "Local ${dataset}: ${count} snapshots <= keep(${keep}), nothing to prune"
@@ -249,7 +303,10 @@ prune_local_dataset() {
   local i
   for ((i=0; i<remove_count; i++)); do
     s="${snaps[$i]}"
-    run_cmd zfs destroy "${dataset}@${s}"
+    if ! run_cmd zfs destroy "${dataset}@${s}"; then
+      log "ERROR: Local ${dataset}: failed to destroy ${dataset}@${s}"
+      return 1
+    fi
   done
 }
 
@@ -388,7 +445,11 @@ while IFS= read -r map_line; do
     remote_ds="$src"
     remote_anchor=""
     if [[ "$PRUNE_REMOTE" == "1" ]]; then
-      remote_anchor="$(newest_snap_local "$local_ds")"
+      if ! remote_anchor="$(newest_snap_local "$local_ds")"; then
+        log "ERROR: Skipping remote prune for ${remote_ds} because local destination ${local_ds} could not be queried"
+        FAILED_DATASETS+=("$remote_ds")
+        remote_anchor="__SKIP__"
+      fi
     fi
     if [[ "$PRUNE_LOCAL" == "1" ]]; then
       if ! prune_local_dataset "$local_ds" "$PRUNE_KEEP_LOCAL"; then
@@ -396,7 +457,7 @@ while IFS= read -r map_line; do
         FAILED_DATASETS+=("$local_ds")
       fi
     fi
-    if [[ "$PRUNE_REMOTE" == "1" ]]; then
+    if [[ "$PRUNE_REMOTE" == "1" && "$remote_anchor" != "__SKIP__" ]]; then
       if ! prune_remote_dataset "$remote_ds" "$PRUNE_KEEP_REMOTE" "$remote_anchor"; then
         log "ERROR: Remote prune failed for ${remote_ds}"
         FAILED_DATASETS+=("$remote_ds")

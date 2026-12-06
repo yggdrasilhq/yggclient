@@ -22,7 +22,19 @@ case "$cmd" in
   list)
     # Parse flags; last arg is dataset
     dataset="${*: -1}"
-    snap_file="$state_dir/${dataset//\//_}.snaps"
+    ds_key="${dataset//\//_}"
+    if [[ "$*" == *"-t snapshot"* ]]; then
+      if [[ -f "${SHIFT_TEST_STATE}/fail_local_list_${ds_key}" ]]; then
+        echo "cannot list snapshots on '$dataset': I/O error" >&2
+        exit 1
+      fi
+    else
+      if [[ -f "${SHIFT_TEST_STATE}/fail_local_exists_${ds_key}" ]]; then
+        echo "cannot open '$dataset': I/O error" >&2
+        exit 1
+      fi
+    fi
+    snap_file="$state_dir/${ds_key}.snaps"
     if [[ ! -f "$snap_file" ]]; then
       echo "cannot open '$dataset': dataset does not exist" >&2
       exit 1
@@ -39,8 +51,13 @@ case "$cmd" in
     target="$1"
     dataset="${target%%@*}"
     snap="${target#*@}"
-    snap_file="$state_dir/${dataset//\//_}.snaps"
+    ds_key="${dataset//\//_}"
+    snap_file="$state_dir/${ds_key}.snaps"
     printf '%s\n' "$target" >> "${SHIFT_TEST_STATE}/local_destroyed.log"
+    if [[ -f "${SHIFT_TEST_STATE}/fail_local_destroy_${ds_key}_${snap}" ]] || [[ -f "${SHIFT_TEST_STATE}/fail_local_destroy_${ds_key}" ]]; then
+      echo "cannot destroy '$target': dataset is busy" >&2
+      exit 1
+    fi
     grep -vxF "$snap" "$snap_file" > "${snap_file}.tmp" || true
     mv "${snap_file}.tmp" "$snap_file"
     ;;
@@ -225,5 +242,76 @@ SHIFT_DATASET_MAPS="tank/c=backup/c" \
 bash "$SHIFT_PRUNE" push --keep-local 2 --keep-remote 2
 
 assert_eq "$(tr '\n' ' ' < "$S3/local/tank_c.snaps" | sed 's/ $//')" "shift-2 shift-3 shift-4 shift-5" "case3 preserves destination newest snapshot shift-2 on source"
+
+# --- Test 4: Pull mode - failed local destination listing is an error and prunes nothing on remote ---
+S4="$TMPDIR_TEST/case4"
+mkdir -p "$S4"
+setup_snaps "$S4" remote "backup/d" shift-1 shift-2 shift-3 shift-4
+setup_snaps "$S4" local "tank/d" shift-1 shift-2
+touch "$S4/fail_local_list_tank_d"
+
+set +e
+err4=$(
+  PATH="$FAKE_BIN:$PATH" \
+  SHIFT_TEST_STATE="$S4" \
+  SHIFT_RETRY_DELAYS="0 0 0" \
+  SHIFT_REMOTE="root@backup.example.invalid" \
+  SHIFT_DATASET_MAPS="backup/d=tank/d" \
+  bash "$SHIFT_PRUNE" pull --keep-local 1 --keep-remote 1 2>&1
+)
+rc4=$?
+set -e
+if [[ "$rc4" -eq 0 ]]; then
+  echo "FAIL: case4 expected non-zero exit when local destination listing fails in pull mode" >&2
+  exit 1
+fi
+assert_eq "$(tr '\n' ' ' < "$S4/remote/backup_d.snaps" | sed 's/ $//')" "shift-1 shift-2 shift-3 shift-4" "case4 remote source must not be pruned when local destination listing fails"
+if ! printf '%s' "$err4" | grep -qF "backup/d"; then
+  echo "FAIL: case4 summary should mention failed dataset backup/d" >&2
+  exit 1
+fi
+
+# --- Test 5: Divergent histories - destination anchor missing from source list prunes nothing ---
+S5="$TMPDIR_TEST/case5"
+mkdir -p "$S5"
+setup_snaps "$S5" local "tank/e" shift-1 shift-2 shift-3 shift-4
+setup_snaps "$S5" remote "backup/e" shift-99
+
+PATH="$FAKE_BIN:$PATH" \
+SHIFT_TEST_STATE="$S5" \
+SHIFT_RETRY_DELAYS="0 0 0" \
+SHIFT_REMOTE="root@backup.example.invalid" \
+SHIFT_DATASET_MAPS="tank/e=backup/e" \
+bash "$SHIFT_PRUNE" push --keep-local 1 --keep-remote 1
+
+assert_eq "$(tr '\n' ' ' < "$S5/local/tank_e.snaps" | sed 's/ $//')" "shift-1 shift-2 shift-3 shift-4" "case5 divergent anchor must fail closed and prune nothing"
+
+# --- Test 6: Failed local destroy stops that dataset and appears in final summary ---
+S6="$TMPDIR_TEST/case6"
+mkdir -p "$S6"
+setup_snaps "$S6" local "tank/f" shift-1 shift-2 shift-3 shift-4
+setup_snaps "$S6" remote "backup/f" shift-1 shift-2 shift-3 shift-4
+touch "$S6/fail_local_destroy_tank_f_shift-1"
+
+set +e
+err6=$(
+  PATH="$FAKE_BIN:$PATH" \
+  SHIFT_TEST_STATE="$S6" \
+  SHIFT_RETRY_DELAYS="0 0 0" \
+  SHIFT_REMOTE="root@backup.example.invalid" \
+  SHIFT_DATASET_MAPS="tank/f=backup/f" \
+  bash "$SHIFT_PRUNE" push --keep-local 1 --keep-remote 1 2>&1
+)
+rc6=$?
+set -e
+if [[ "$rc6" -eq 0 ]]; then
+  echo "FAIL: case6 expected non-zero exit when local destroy fails" >&2
+  exit 1
+fi
+assert_eq "$(tr '\n' ' ' < "$S6/local/tank_f.snaps" | sed 's/ $//')" "shift-1 shift-2 shift-3 shift-4" "case6 failed local destroy must stop before destroying shift-2/shift-3"
+if ! printf '%s' "$err6" | grep -qF "tank/f"; then
+  echo "FAIL: case6 summary should mention failed dataset tank/f" >&2
+  exit 1
+fi
 
 echo "PASS: all shift-prune tests passed"

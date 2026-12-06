@@ -45,11 +45,6 @@ run_remote_retry() {
       rm -f "$out_file" "$err_file"
       return 0
     fi
-    if (( rc == FLOCK_CONFLICT_RC )); then
-      cat "$err_file" >&2
-      rm -f "$out_file" "$err_file"
-      return "$rc"
-    fi
     if (( attempt >= max_retries )); then
       cat "$err_file" >&2
       rm -f "$out_file" "$err_file"
@@ -94,7 +89,11 @@ remote_dataset_exists() {
   done
 }
 
-# Build a remote shell command serialized under a per-pool flock on /run/lock (or /tmp).
+# Build a remote shell command serialized under a per-pool flock.
+# The lock lives on the remote host that owns the pool; every executor reaches
+# that pool via ssh to that host, so a host-local lock at
+# /run/lock/shift-prune.<pool>.lock is shared by all executors and no
+# cross-host locking is needed.
 remote_flock_cmd() {
   local timeout="$1" pool="$2"
   shift 2
@@ -102,8 +101,8 @@ remote_flock_cmd() {
   for arg in "$@"; do
     printf -v cmd_q '%s%s%q' "$cmd_q" "${cmd_q:+ }" "$arg"
   done
-  printf 'd=/run/lock; [ -d "$d" ] || d=/tmp; exec flock -E %d -w %q "$d/shift-prune.%s.lock" %s' \
-    "$FLOCK_CONFLICT_RC" "$timeout" "$pool" "$cmd_q"
+  printf 'if [ ! -d /run/lock ] || [ ! -w /run/lock ]; then echo "shift-prune: /run/lock missing or not writable on remote" >&2; exit 1; fi; exec flock -w %q /run/lock/shift-prune.%s.lock sh -c %q' \
+    "$timeout" "$pool" "echo SHIFT_PRUNE_LOCKED; exec ${cmd_q}"
 }
 
 # Returns 0 if snapshot exists, 1 if absent, 2 if remote check failed.
@@ -120,19 +119,47 @@ remote_snapshot_exists() {
 }
 
 # Re-check snapshot existence under the same per-pool remote flock.
-# Returns 0 if snapshot exists, 1 if absent, 2 if lock timed out or check failed.
+# Returns 0 if snapshot exists, 1 if absent, 2 if lock not acquired or check failed.
 remote_snapshot_exists_locked() {
   local dataset="$1" snap="$2"
   local pool="${dataset%%/*}"
-  local remote_cmd list_out
+  local remote_cmd
   remote_cmd="$(remote_flock_cmd "$REMOTE_LOCK_TIMEOUT" "$pool" zfs list -H -t snapshot -o name -r "$dataset")"
-  if ! list_out="$(run_remote_retry "$remote_cmd")"; then
-    return 2
-  fi
-  if printf '%s\n' "$list_out" | grep -qxF "${dataset}@${snap}"; then
-    return 0
-  fi
-  return 1
+
+  local attempt=0
+  local max_retries="${#RETRY_DELAYS[@]}"
+  local out_file err_file rc delay
+  out_file="$(mktemp)"
+  err_file="$(mktemp)"
+
+  while true; do
+    : >"$out_file"
+    : >"$err_file"
+    rc=0
+    ssh -n "${SSH_ARGS[@]}" "$REMOTE" "$remote_cmd" >"$out_file" 2>"$err_file" || rc=$?
+    if (( rc == 0 )); then
+      if grep -qxF "${dataset}@${snap}" "$out_file"; then
+        rm -f "$out_file" "$err_file"
+        return 0
+      fi
+      rm -f "$out_file" "$err_file"
+      return 1
+    fi
+    if (( rc != 255 )) && ! grep -qxF 'SHIFT_PRUNE_LOCKED' "$out_file"; then
+      cat "$err_file" >&2
+      rm -f "$out_file" "$err_file"
+      return 2
+    fi
+    if (( attempt >= max_retries )); then
+      cat "$err_file" >&2
+      rm -f "$out_file" "$err_file"
+      return 2
+    fi
+    delay="${RETRY_DELAYS[$attempt]}"
+    log "Remote locked existence check failed for ${dataset}@${snap} (exit ${rc}, attempt $((attempt + 1))/$((max_retries + 1))); retrying in ${delay}s"
+    sleep "$delay"
+    attempt=$((attempt + 1))
+  done
 }
 
 # Destroy a remote snapshot with per-pool remote flock serialization and retries,
@@ -172,24 +199,23 @@ remote_destroy_snapshot() {
 
   local attempt=0
   local max_retries="${#RETRY_DELAYS[@]}"
-  local rc delay
+  local out_file rc delay
+  out_file="$(mktemp)"
 
   while true; do
+    : >"$out_file"
     rc=0
-    ssh -n "${SSH_ARGS[@]}" "$REMOTE" "$remote_cmd" || rc=$?
+    ssh -n "${SSH_ARGS[@]}" "$REMOTE" "$remote_cmd" >"$out_file" || rc=$?
     if (( rc == 0 )); then
+      rm -f "$out_file"
       return 0
-    fi
-
-    if (( rc == FLOCK_CONFLICT_RC )); then
-      log "ERROR: Remote ${full}: timed out waiting for pool lock (${pool}); completion uncertain (recording as uncertain and skipping rest of ${dataset})"
-      return 2
     fi
 
     # SSH exit 255 indicates a transport/connection drop where the remote
     # `zfs destroy` may still be running. Re-check existence under the same
     # per-pool lock; only treat it as done if confirmed absent.
     if (( rc == 255 )); then
+      rm -f "$out_file"
       if remote_snapshot_exists_locked "$dataset" "$snap"; then
         exists_rc=0
       else
@@ -203,7 +229,14 @@ remote_destroy_snapshot() {
       return 2
     fi
 
+    if ! grep -qxF 'SHIFT_PRUNE_LOCKED' "$out_file"; then
+      rm -f "$out_file"
+      log "ERROR: Remote ${full}: failed to acquire pool lock (${pool}) (exit ${rc}); completion uncertain (recording as uncertain and skipping rest of ${dataset})"
+      return 2
+    fi
+
     if (( attempt >= max_retries )); then
+      rm -f "$out_file"
       return "$rc"
     fi
     delay="${RETRY_DELAYS[$attempt]}"
@@ -217,9 +250,11 @@ remote_destroy_snapshot() {
       exists_rc=$?
     fi
     if (( exists_rc == 1 )); then
+      rm -f "$out_file"
       log "Remote ${full}: snapshot no longer exists after failed destroy; treating as destroyed"
       return 0
     elif (( exists_rc != 0 )); then
+      rm -f "$out_file"
       log "ERROR: Remote ${full}: could not verify snapshot existence before retry (exit ${rc}); completion uncertain (recording as uncertain and skipping rest of ${dataset})"
       return 2
     fi
@@ -449,7 +484,6 @@ PRUNE_REMOTE="${SHIFT_PRUNE_REMOTE:-1}"
 DRY_RUN="${SHIFT_DRY_RUN:-0}"
 RETRY_DELAYS_STR="${SHIFT_RETRY_DELAYS:-2 5 10}"
 REMOTE_LOCK_TIMEOUT="${SHIFT_REMOTE_LOCK_TIMEOUT:-30}"
-FLOCK_CONFLICT_RC=75
 
 read -r -a RETRY_DELAYS <<< "$RETRY_DELAYS_STR"
 

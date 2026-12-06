@@ -23,11 +23,21 @@ fi
 # a stale inherited INFISICAL_TOKEN must never shadow it.
 if [ -n "${INFISICAL_CLIENT_ID:-}" ] && [ -n "${INFISICAL_CLIENT_SECRET:-}" ]; then
   # Retry transient exchange failures (up to 3 attempts) and fall back to
-  # python3 when jq is not installed. Pass the JSON body on stdin so the
-  # client secret never appears in curl's argv.
+  # python3 when jq is not installed. Encode the JSON body with jq/python3
+  # reading credentials from env and pass it on stdin so neither credential
+  # ever appears in child argv.
+  if command -v jq >/dev/null 2>&1; then
+    _req_body=$(INFISICAL_CLIENT_ID="$INFISICAL_CLIENT_ID" INFISICAL_CLIENT_SECRET="$INFISICAL_CLIENT_SECRET" \
+      jq -cn '{clientId: env.INFISICAL_CLIENT_ID, clientSecret: env.INFISICAL_CLIENT_SECRET}')
+  elif command -v python3 >/dev/null 2>&1; then
+    _req_body=$(INFISICAL_CLIENT_ID="$INFISICAL_CLIENT_ID" INFISICAL_CLIENT_SECRET="$INFISICAL_CLIENT_SECRET" \
+      python3 -c 'import json,os; print(json.dumps({"clientId": os.environ["INFISICAL_CLIENT_ID"], "clientSecret": os.environ["INFISICAL_CLIENT_SECRET"]}))')
+  else
+    echo "iexport Error: universal-auth exchange requires jq or python3." >&2; exit 1;
+  fi
   INFISICAL_TOKEN=""
   for _attempt in 1 2 3; do
-    _json=$(printf '{"clientId":"%s","clientSecret":"%s"}' "$INFISICAL_CLIENT_ID" "$INFISICAL_CLIENT_SECRET" \
+    _json=$(printf '%s' "$_req_body" \
       | curl -s --max-time 20 "${INFISICAL_API_URL%/}/api/v1/auth/universal-auth/login" \
         -H 'Content-Type: application/json' \
         --data-binary @- || true)
@@ -41,14 +51,16 @@ except Exception: print("")' 2>/dev/null || true)
     [ -n "$INFISICAL_TOKEN" ] && break
     [ "$_attempt" -lt 3 ] && sleep 1
   done
-  unset _attempt _json
-  if [ -n "${INFISICAL_TOKEN:-}" ]; then
-    export INFISICAL_TOKEN
+  unset _attempt _json _req_body
+  if [ -z "$INFISICAL_TOKEN" ]; then
+    echo "iexport Error: universal-auth exchange failed (check INFISICAL_CLIENT_ID/SECRET)." >&2; exit 1;
   fi
+  export INFISICAL_TOKEN
 fi
 if [ -z "${INFISICAL_TOKEN:-}" ]; then
   echo "iexport Error: set INFISICAL_TOKEN or INFISICAL_CLIENT_ID+INFISICAL_CLIENT_SECRET." >&2; exit 1;
 fi
+export INFISICAL_TOKEN
 
 INFISICAL_DOMAIN_ARGS=()
 if [ -n "$INFISICAL_API_URL" ]; then
@@ -58,7 +70,7 @@ fi
 # --- 1. Fetch all raw secrets from Infisical ---
 # We use the 'dotenv' format and pipe it through 'sed' to immediately
 # prepend the 'export' keyword. The result is stored in a variable.
-SECRETS=$(infisical "${INFISICAL_DOMAIN_ARGS[@]}" export --format=dotenv --token="$INFISICAL_TOKEN" --projectId="$INFISICAL_PROJECT_ID" | sed 's/^/export /')
+SECRETS=$(infisical "${INFISICAL_DOMAIN_ARGS[@]}" export --format=dotenv --projectId="$INFISICAL_PROJECT_ID" | sed 's/^/export /')
 
 # --- 2. Load these secrets into the current script's environment ---
 # This 'eval' is crucial. It makes the variables like ACTIVE_GEMINI_API_KEY

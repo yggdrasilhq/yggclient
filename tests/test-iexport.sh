@@ -41,6 +41,7 @@ cat > "$FAKE_BIN/infisical" <<'EOF'
 set -euo pipefail
 state_dir="${IEXPORT_TEST_STATE:?}"
 printf '%s\n' "$*" > "$state_dir/infisical_args.log"
+printf '%s' "${INFISICAL_TOKEN:-}" > "$state_dir/infisical_token_env.log"
 printf 'EXAMPLE_SECRET=example-value\n'
 EOF
 chmod +x "$FAKE_BIN/infisical"
@@ -82,7 +83,7 @@ assert_not_contains() {
   fi
 }
 
-# --- Test 1: Fresh exchange wins over stale INFISICAL_TOKEN, and secret stays out of argv ---
+# --- Test 1: Fresh exchange wins over stale INFISICAL_TOKEN, and credentials stay out of argv/logs ---
 S1="$(run_case case1)"
 out1=$(
   PATH="$FAKE_BIN:$PATH" \
@@ -96,13 +97,23 @@ out1=$(
   bash "$IEXPORT"
 )
 assert_contains "$out1" "export EXAMPLE_SECRET=example-value" "case1 exports secret"
+assert_not_contains "$out1" "fresh-example-token" "case1 access token must not appear in stdout"
+assert_not_contains "$out1" "example-secret-value" "case1 client secret must not appear in stdout"
 inf_args1="$(cat "$S1/infisical_args.log")"
-assert_contains "$inf_args1" "--token=fresh-example-token" "case1 fresh token beats stale INFISICAL_TOKEN"
-assert_not_contains "$inf_args1" "stale-inherited-token" "case1 stale token must not be used"
+inf_env1="$(cat "$S1/infisical_token_env.log")"
+assert_not_contains "$inf_args1" "fresh-example-token" "case1 access token must not appear in infisical argv"
+assert_not_contains "$inf_args1" "stale-inherited-token" "case1 stale token must not appear in infisical argv"
+assert_not_contains "$inf_args1" "example-secret-value" "case1 client secret must not appear in infisical argv"
+assert_not_contains "$inf_args1" "--token" "case1 --token flag must not be passed to infisical"
+if [ "$inf_env1" != "fresh-example-token" ]; then
+  echo "FAIL: case1 expected INFISICAL_TOKEN=fresh-example-token in infisical env, got '$inf_env1'" >&2
+  exit 1
+fi
 
 curl_argv1="$(cat "$S1/curl_argv.log")"
 curl_stdin1="$(cat "$S1/curl_stdin.log")"
 assert_not_contains "$curl_argv1" "example-secret-value" "case1 client secret must not appear in curl argv"
+assert_not_contains "$curl_argv1" "fresh-example-token" "case1 access token must not appear in curl argv"
 assert_contains "$curl_argv1" "--data-binary @-" "case1 curl reads body from stdin"
 assert_contains "$curl_stdin1" '"clientSecret":"example-secret-value"' "case1 client secret sent via stdin"
 
@@ -138,9 +149,14 @@ out3=$(
 )
 assert_contains "$out3" "export EXAMPLE_SECRET=example-value" "case3 python3 fallback succeeds without jq"
 inf_args3="$(cat "$S3/infisical_args.log")"
-assert_contains "$inf_args3" "--token=fresh-example-token" "case3 python3 fallback extracts accessToken"
+inf_env3="$(cat "$S3/infisical_token_env.log")"
+assert_not_contains "$inf_args3" "fresh-example-token" "case3 access token must not appear in infisical argv"
+if [ "$inf_env3" != "fresh-example-token" ]; then
+  echo "FAIL: case3 python3 fallback expected INFISICAL_TOKEN=fresh-example-token in env, got '$inf_env3'" >&2
+  exit 1
+fi
 
-# --- Test 4: Total failure gives expected error and exits 1 ---
+# --- Test 4: Total failure gives universal-auth exchange failed error and exits 1 ---
 S4="$(run_case case4)"
 set +e
 err4=$(
@@ -160,10 +176,74 @@ if [ "$rc4" -ne 1 ]; then
   echo "FAIL: case4 expected exit 1, got $rc4" >&2
   exit 1
 fi
-assert_contains "$err4" "iexport Error: set INFISICAL_TOKEN or INFISICAL_CLIENT_ID+INFISICAL_CLIENT_SECRET." "case4 prints expected error"
+assert_contains "$err4" "iexport Error: universal-auth exchange failed (check INFISICAL_CLIENT_ID/SECRET)." "case4 prints exchange-failure error"
+assert_not_contains "$err4" "example-secret-value" "case4 client secret must not appear in error logs"
 if [ "$(cat "$S4/curl_count")" != "3" ]; then
   echo "FAIL: case4 expected 3 curl attempts, got $(cat "$S4/curl_count")" >&2
   exit 1
 fi
+
+# --- Test 5: Missing both token and client credentials gives missing-credentials error ---
+S5="$(run_case case5)"
+set +e
+err5=$(
+  PATH="$FAKE_BIN:$PATH" \
+  IEXPORT_TEST_STATE="$S5" \
+  INFISICAL_PROJECT_ID="example-project-id" \
+  INFISICAL_API_URL="https://secrets.example.invalid" \
+  INFISICAL_CLIENT_ID="" \
+  INFISICAL_CLIENT_SECRET="" \
+  INFISICAL_TOKEN="" \
+  bash "$IEXPORT" 2>&1 >/dev/null
+)
+rc5=$?
+set -e
+if [ "$rc5" -ne 1 ]; then
+  echo "FAIL: case5 expected exit 1, got $rc5" >&2
+  exit 1
+fi
+assert_contains "$err5" "iexport Error: set INFISICAL_TOKEN or INFISICAL_CLIENT_ID+INFISICAL_CLIENT_SECRET." "case5 prints missing-credentials error"
+
+# --- Test 6: Special characters (quotes, backslashes, newlines) in credentials encode to valid JSON ---
+special_id=$'id-"quote"\\slash\nnewline'
+special_secret=$'sec-"quote"\\slash\nnewline'
+
+S6_jq="$(run_case case6_jq)"
+PATH="$FAKE_BIN:$PATH" \
+IEXPORT_TEST_STATE="$S6_jq" \
+FAKE_CURL_FAIL_UNTIL=0 \
+INFISICAL_PROJECT_ID="example-project-id" \
+INFISICAL_API_URL="https://secrets.example.invalid" \
+INFISICAL_CLIENT_ID="$special_id" \
+INFISICAL_CLIENT_SECRET="$special_secret" \
+bash "$IEXPORT" >/dev/null
+
+EXPECT_ID="$special_id" EXPECT_SECRET="$special_secret" python3 -c '
+import json, os, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    data = json.load(f)
+assert data["clientId"] == os.environ["EXPECT_ID"], f"clientId mismatch: {data!r}"
+assert data["clientSecret"] == os.environ["EXPECT_SECRET"], f"clientSecret mismatch: {data!r}"
+' "$S6_jq/curl_stdin.log"
+assert_not_contains "$(cat "$S6_jq/curl_argv.log")" "$special_secret" "case6_jq special secret must not appear in curl argv"
+
+S6_py="$(run_case case6_py)"
+PATH="$NOJQ_BIN" \
+IEXPORT_TEST_STATE="$S6_py" \
+FAKE_CURL_FAIL_UNTIL=0 \
+INFISICAL_PROJECT_ID="example-project-id" \
+INFISICAL_API_URL="https://secrets.example.invalid" \
+INFISICAL_CLIENT_ID="$special_id" \
+INFISICAL_CLIENT_SECRET="$special_secret" \
+bash "$IEXPORT" >/dev/null
+
+EXPECT_ID="$special_id" EXPECT_SECRET="$special_secret" python3 -c '
+import json, os, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    data = json.load(f)
+assert data["clientId"] == os.environ["EXPECT_ID"], f"clientId mismatch: {data!r}"
+assert data["clientSecret"] == os.environ["EXPECT_SECRET"], f"clientSecret mismatch: {data!r}"
+' "$S6_py/curl_stdin.log"
+assert_not_contains "$(cat "$S6_py/curl_argv.log")" "$special_secret" "case6_py special secret must not appear in curl argv"
 
 echo "PASS: all iexport tests passed"

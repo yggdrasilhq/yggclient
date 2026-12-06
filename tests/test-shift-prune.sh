@@ -165,6 +165,16 @@ case "$sub" in
       exit 255
     fi
 
+    # Optional: simulate non-255 failure AFTER remote destroy already removed snapshot
+    drop_after_non255_file="${SHIFT_TEST_STATE}/drop_after_non255_${ds_key}_${snap}"
+    if [[ -f "$drop_after_non255_file" ]]; then
+      rm -f "$drop_after_non255_file"
+      grep -vxF "$snap" "$snap_file" > "${snap_file}.tmp" || true
+      mv "${snap_file}.tmp" "$snap_file"
+      echo "cannot destroy '${target}': transient error after removal" >&2
+      exit 1
+    fi
+
     # Optional: simulate ssh disconnect while remote destroy is still in flight
     # and completes late (after the subsequent existence check).
     delayed_file="${SHIFT_TEST_STATE}/delayed_destroy_${ds_key}_${snap}"
@@ -173,6 +183,11 @@ case "$sub" in
       touch "${SHIFT_TEST_STATE}/late_complete_on_list_${ds_key}_${snap}"
       echo "ssh: connection closed while remote destroy still running" >&2
       exit 255
+    fi
+
+    if [[ -f "${SHIFT_TEST_STATE}/arm_fail_list_on_destroy_${ds_key}" ]]; then
+      rm -f "${SHIFT_TEST_STATE}/arm_fail_list_on_destroy_${ds_key}"
+      printf 'always' > "${SHIFT_TEST_STATE}/fail_list_${ds_key}"
     fi
 
     fail_if_configured "destroy_${ds_key}" 1 "cannot destroy '${target}': dataset is busy"
@@ -378,6 +393,76 @@ if ! printf '%s' "$err7" | grep -qi "uncertain"; then
 fi
 if ! printf '%s' "$err7" | grep -qF "backup/g"; then
   echo "FAIL: case7 summary should name dataset backup/g" >&2
+  exit 1
+fi
+
+# --- Test 8: Non-255 destroy failure checks existence before retrying and succeeds on retry ---
+S8="$TMPDIR_TEST/case8"
+mkdir -p "$S8"
+setup_snaps "$S8" local "tank/i" shift-1 shift-2 shift-3
+setup_snaps "$S8" remote "backup/i" shift-1 shift-2 shift-3
+printf '1' > "$S8/fail_destroy_backup_i"
+
+PATH="$FAKE_BIN:$PATH" \
+SHIFT_TEST_STATE="$S8" \
+SHIFT_RETRY_DELAYS="0 0 0" \
+SHIFT_REMOTE="root@backup.example.invalid" \
+SHIFT_DATASET_MAPS="tank/i=backup/i" \
+bash "$SHIFT_PRUNE" push --keep-local 2 --keep-remote 2
+
+assert_eq "$(tr '\n' ' ' < "$S8/remote/backup_i.snaps" | sed 's/ $//')" "shift-2 shift-3" "case8 non-255 failure retried and pruned shift-1"
+i_shift1_attempts="$(grep -c '^backup/i@shift-1$' "$S8/remote_destroy_attempts.log" || true)"
+assert_eq "$i_shift1_attempts" "2" "case8 shift-1 should have 1 failed destroy + 1 retry"
+
+# --- Test 9: Non-255 destroy failure where snapshot is already gone counts as destroyed without retry ---
+S9="$TMPDIR_TEST/case9"
+mkdir -p "$S9"
+setup_snaps "$S9" local "tank/j" shift-1 shift-2 shift-3
+setup_snaps "$S9" remote "backup/j" shift-1 shift-2 shift-3
+touch "$S9/drop_after_non255_backup_j_shift-1"
+
+PATH="$FAKE_BIN:$PATH" \
+SHIFT_TEST_STATE="$S9" \
+SHIFT_RETRY_DELAYS="0 0 0" \
+SHIFT_REMOTE="root@backup.example.invalid" \
+SHIFT_DATASET_MAPS="tank/j=backup/j" \
+bash "$SHIFT_PRUNE" push --keep-local 2 --keep-remote 2
+
+assert_eq "$(tr '\n' ' ' < "$S9/remote/backup_j.snaps" | sed 's/ $//')" "shift-2 shift-3" "case9 remote keeps 2"
+j_shift1_attempts="$(grep -c '^backup/j@shift-1$' "$S9/remote_destroy_attempts.log" || true)"
+assert_eq "$j_shift1_attempts" "1" "case9 shift-1 must not be retried when existence check shows it is already gone"
+
+# --- Test 10: Non-255 destroy failure where existence check fails -> fail closed, no retry, uncertain summary ---
+S10="$TMPDIR_TEST/case10"
+mkdir -p "$S10"
+setup_snaps "$S10" local "tank/k" shift-1 shift-2 shift-3
+setup_snaps "$S10" remote "backup/k" shift-1 shift-2 shift-3
+printf '1' > "$S10/fail_destroy_backup_k"
+touch "$S10/arm_fail_list_on_destroy_backup_k"
+
+set +e
+err10=$(
+  PATH="$FAKE_BIN:$PATH" \
+  SHIFT_TEST_STATE="$S10" \
+  SHIFT_RETRY_DELAYS="0 0 0" \
+  SHIFT_REMOTE="root@backup.example.invalid" \
+  SHIFT_DATASET_MAPS="tank/k=backup/k" \
+  bash "$SHIFT_PRUNE" push --keep-local 2 --keep-remote 2 2>&1
+)
+rc10=$?
+set -e
+if [[ "$rc10" -eq 0 ]]; then
+  echo "FAIL: case10 expected non-zero exit when existence check fails before retry" >&2
+  exit 1
+fi
+k_shift1_attempts="$(grep -c '^backup/k@shift-1$' "$S10/remote_destroy_attempts.log" || true)"
+assert_eq "$k_shift1_attempts" "1" "case10 must not retry destroy when existence check fails"
+if ! printf '%s' "$err10" | grep -qi "uncertain"; then
+  echo "FAIL: case10 summary should record snapshot as uncertain" >&2
+  exit 1
+fi
+if ! printf '%s' "$err10" | grep -qF "backup/k"; then
+  echo "FAIL: case10 summary should name dataset backup/k" >&2
   exit 1
 fi
 

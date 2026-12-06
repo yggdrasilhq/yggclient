@@ -150,9 +150,22 @@ remote_destroy_snapshot() {
       return "$rc"
     fi
     delay="${RETRY_DELAYS[$attempt]}"
-    log "Remote destroy failed for ${full} (exit ${rc}, attempt $((attempt + 1))/$((max_retries + 1))); retrying in ${delay}s"
+    log "Remote destroy failed for ${full} (exit ${rc}, attempt $((attempt + 1))/$((max_retries + 1))); checking existence in ${delay}s before retry"
     sleep "$delay"
     attempt=$((attempt + 1))
+
+    if remote_snapshot_exists "$dataset" "$snap"; then
+      exists_rc=0
+    else
+      exists_rc=$?
+    fi
+    if (( exists_rc == 1 )); then
+      log "Remote ${full}: snapshot no longer exists after failed destroy; treating as destroyed"
+      return 0
+    elif (( exists_rc != 0 )); then
+      log "ERROR: Remote ${full}: could not verify snapshot existence before retry (exit ${rc}); completion uncertain (recording as uncertain and skipping rest of ${dataset})"
+      return 2
+    fi
   done
 }
 

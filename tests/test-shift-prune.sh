@@ -1004,4 +1004,185 @@ if ! grep -q '^shift-prune\.backup\.lock ' "$S21/flock.log"; then
   exit 1
 fi
 
+# Helper: build a PATH directory with standard tools except grep (forces exit 127).
+NO_GREP_BIN="$TMPDIR_TEST/no_grep_bin"
+mkdir -p "$NO_GREP_BIN"
+for tool_dir in /usr/bin /bin; do
+  [[ -d "$tool_dir" ]] || continue
+  for bin_path in "$tool_dir"/*; do
+    [[ -e "$bin_path" ]] || continue
+    bin_name="${bin_path##*/}"
+    [[ "$bin_name" == "grep" ]] && continue
+    [[ -e "$NO_GREP_BIN/$bin_name" ]] || ln -s "$bin_path" "$NO_GREP_BIN/$bin_name"
+  done
+done
+
+# Helper: directory with a fake grep that exits with a configured code on demand.
+FAIL_GREP_BIN="$TMPDIR_TEST/fail_grep_bin"
+mkdir -p "$FAIL_GREP_BIN"
+cat > "$FAIL_GREP_BIN/grep" <<'EOF'
+#!/usr/bin/env bash
+if [[ -f "${SHIFT_TEST_STATE:-}/fail_grep_rc" ]]; then
+  if [[ -f "${SHIFT_TEST_STATE:-}/fail_grep_pattern" ]]; then
+    pat="$(cat "${SHIFT_TEST_STATE}/fail_grep_pattern")"
+    if [[ "$*" == *"$pat"* ]]; then
+      exit "$(cat "${SHIFT_TEST_STATE}/fail_grep_rc")"
+    fi
+  else
+    exit "$(cat "${SHIFT_TEST_STATE}/fail_grep_rc")"
+  fi
+fi
+exec /usr/bin/grep "$@"
+EOF
+chmod +x "$FAIL_GREP_BIN/grep"
+
+# --- Test 22: Locked recheck with grep exiting 2 -> no retry destroy, uncertain ---
+S22="$TMPDIR_TEST/case22"
+mkdir -p "$S22"
+setup_snaps "$S22" local "tank/z1" shift-1 shift-2 shift-3
+setup_snaps "$S22" remote "backup/z1" shift-1 shift-2 shift-3
+printf '1' > "$S22/fail_destroy_backup_z1"
+printf '255' > "$S22/fail_rc_destroy_backup_z1"
+printf '%s' 'ssh: connection closed during destroy' > "$S22/fail_msg_destroy_backup_z1"
+printf '2' > "$S22/fail_grep_rc"
+printf 'backup/z1@shift-1' > "$S22/fail_grep_pattern"
+
+set +e
+err22=$(
+  PATH="$FAKE_BIN:$FAIL_GREP_BIN:$PATH" \
+  SHIFT_TEST_STATE="$S22" \
+  SHIFT_RETRY_DELAYS="0 0" \
+  SHIFT_REMOTE="root@backup.example.invalid" \
+  SHIFT_DATASET_MAPS="tank/z1=backup/z1" \
+  bash "$SHIFT_PRUNE" push --keep-local 1 --keep-remote 1 2>&1
+)
+rc22=$?
+set -e
+if [[ "$rc22" -eq 0 ]]; then
+  echo "FAIL: case22 expected non-zero exit when locked recheck grep exits 2" >&2
+  exit 1
+fi
+z1_attempts="$(grep -c '^backup/z1@shift-1$' "$S22/remote_destroy_attempts.log" || true)"
+assert_eq "$z1_attempts" "1" "case22 must not retry destroy when locked recheck grep exits 2"
+assert_eq "$(tr '\n' ' ' < "$S22/remote/backup_z1.snaps" | sed 's/ $//')" "shift-1 shift-2 shift-3" "case22 remote snapshots must remain intact"
+if ! printf '%s' "$err22" | grep -qi "uncertain"; then
+  echo "FAIL: case22 expected uncertain failure to be reported" >&2
+  exit 1
+fi
+
+# --- Test 23: Locked recheck with grep exiting 127 (missing) -> no retry destroy, uncertain ---
+S23="$TMPDIR_TEST/case23"
+mkdir -p "$S23"
+setup_snaps "$S23" local "tank/z2" shift-1 shift-2 shift-3
+setup_snaps "$S23" remote "backup/z2" shift-1 shift-2 shift-3
+printf '1' > "$S23/fail_destroy_backup_z2"
+printf '255' > "$S23/fail_rc_destroy_backup_z2"
+printf '%s' 'ssh: connection closed during destroy' > "$S23/fail_msg_destroy_backup_z2"
+printf '127' > "$S23/fail_grep_rc"
+printf 'backup/z2@shift-1' > "$S23/fail_grep_pattern"
+
+set +e
+err23=$(
+  PATH="$FAKE_BIN:$FAIL_GREP_BIN:$PATH" \
+  SHIFT_TEST_STATE="$S23" \
+  SHIFT_RETRY_DELAYS="0 0" \
+  SHIFT_REMOTE="root@backup.example.invalid" \
+  SHIFT_DATASET_MAPS="tank/z2=backup/z2" \
+  bash "$SHIFT_PRUNE" push --keep-local 1 --keep-remote 1 2>&1
+)
+rc23=$?
+set -e
+if [[ "$rc23" -eq 0 ]]; then
+  echo "FAIL: case23 expected non-zero exit when grep is missing (127) in locked recheck" >&2
+  exit 1
+fi
+z2_attempts="$(grep -c '^backup/z2@shift-1$' "$S23/remote_destroy_attempts.log" || true)"
+assert_eq "$z2_attempts" "1" "case23 must not retry destroy when grep is missing (127)"
+assert_eq "$(tr '\n' ' ' < "$S23/remote/backup_z2.snaps" | sed 's/ $//')" "shift-1 shift-2 shift-3" "case23 remote snapshots must remain intact"
+if ! printf '%s' "$err23" | grep -qi "uncertain"; then
+  echo "FAIL: case23 expected uncertain failure to be reported" >&2
+  exit 1
+fi
+
+# --- Test 24: Push-mode destination check with grep exiting 2 -> local source NOT pruned, uncertain ---
+S24="$TMPDIR_TEST/case24"
+mkdir -p "$S24"
+setup_snaps "$S24" local "tank/z3" shift-1 shift-2 shift-3
+setup_snaps "$S24" remote "backup/z3" shift-1 shift-2 shift-3
+printf '2' > "$S24/fail_grep_rc"
+
+set +e
+err24=$(
+  PATH="$FAKE_BIN:$FAIL_GREP_BIN:$PATH" \
+  SHIFT_TEST_STATE="$S24" \
+  SHIFT_RETRY_DELAYS="0 0" \
+  SHIFT_REMOTE="root@backup.example.invalid" \
+  SHIFT_DATASET_MAPS="tank/z3=backup/z3" \
+  bash "$SHIFT_PRUNE" push --keep-local 1 --keep-remote 1 2>&1
+)
+rc24=$?
+set -e
+if [[ "$rc24" -eq 0 ]]; then
+  echo "FAIL: case24 expected non-zero exit when destination check grep exits 2" >&2
+  exit 1
+fi
+assert_eq "$(tr '\n' ' ' < "$S24/local/tank_z3.snaps" | sed 's/ $//')" "shift-1 shift-2 shift-3" "case24 local source must NOT be pruned when grep exits 2"
+if ! printf '%s' "$err24" | grep -qi "uncertain"; then
+  echo "FAIL: case24 expected uncertain failure to be reported" >&2
+  exit 1
+fi
+
+# --- Test 25: Push-mode destination check with grep missing (exit 127) -> local source NOT pruned, uncertain ---
+S25="$TMPDIR_TEST/case25"
+mkdir -p "$S25"
+setup_snaps "$S25" local "tank/z4" shift-1 shift-2 shift-3
+setup_snaps "$S25" remote "backup/z4" shift-1 shift-2 shift-3
+
+set +e
+err25=$(
+  PATH="$FAKE_BIN:$NO_GREP_BIN" \
+  SHIFT_TEST_STATE="$S25" \
+  SHIFT_RETRY_DELAYS="0 0" \
+  SHIFT_REMOTE="root@backup.example.invalid" \
+  SHIFT_DATASET_MAPS="tank/z4=backup/z4" \
+  bash "$SHIFT_PRUNE" push --keep-local 1 --keep-remote 1 2>&1
+)
+rc25=$?
+set -e
+if [[ "$rc25" -eq 0 ]]; then
+  echo "FAIL: case25 expected non-zero exit when grep is missing (127) in destination check" >&2
+  exit 1
+fi
+assert_eq "$(tr '\n' ' ' < "$S25/local/tank_z4.snaps" | sed 's/ $//')" "shift-1 shift-2 shift-3" "case25 local source must NOT be pruned when grep is missing (127)"
+if ! printf '%s' "$err25" | grep -qi "uncertain"; then
+  echo "FAIL: case25 expected uncertain failure to be reported" >&2
+  exit 1
+fi
+
+# --- Test 26: Remote locked check-and-destroy works even when remote grep is broken (exit 2) ---
+S26="$TMPDIR_TEST/case26"
+mkdir -p "$S26"
+setup_snaps "$S26" local "tank/z5" shift-1 shift-2 shift-3
+setup_snaps "$S26" remote "backup/z5" shift-1 shift-2 shift-3
+cat > "$REMOTE_FAKE_BIN/grep" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$*" == *"-vxF"* ]]; then
+  exec /usr/bin/grep "$@"
+fi
+exit 2
+EOF
+chmod +x "$REMOTE_FAKE_BIN/grep"
+
+out26=$(
+  PATH="$FAKE_BIN:$PATH" \
+  SHIFT_TEST_STATE="$S26" \
+  SHIFT_RETRY_DELAYS="0 0" \
+  SHIFT_REMOTE="root@backup.example.invalid" \
+  SHIFT_DATASET_MAPS="tank/z5=backup/z5" \
+  bash "$SHIFT_PRUNE" push --keep-local 1 --keep-remote 1 2>&1
+)
+rm -f "$REMOTE_FAKE_BIN/grep"
+assert_eq "$(tr '\n' ' ' < "$S26/local/tank_z5.snaps" | sed 's/ $//')" "shift-3" "case26 local snapshots pruned"
+assert_eq "$(tr '\n' ' ' < "$S26/remote/backup_z5.snaps" | sed 's/ $//')" "shift-3" "case26 remote snapshots pruned without remote grep"
+
 echo "PASS: all shift-prune tests passed"

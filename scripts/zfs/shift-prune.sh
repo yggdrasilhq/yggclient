@@ -57,6 +57,34 @@ run_remote_retry() {
   done
 }
 
+# Match an exact line in a file using grep -qxF.
+# Returns 0 if present, 1 if absent, 2 on matcher error (exit >= 2, e.g. 127).
+file_has_exact_line() {
+  local needle="$1" file="$2" rc=0
+  grep -qxF "$needle" "$file" || rc=$?
+  if (( rc == 0 )); then
+    return 0
+  elif (( rc == 1 )); then
+    return 1
+  fi
+  log "ERROR: Line match failed for '${needle}' (grep exit ${rc})"
+  return 2
+}
+
+# Match an exact line in a string using grep -qxF.
+# Returns 0 if present, 1 if absent, 2 on matcher error (exit >= 2, e.g. 127).
+text_has_exact_line() {
+  local needle="$1" text="$2" rc=0
+  grep -qxF "$needle" <<<"$text" || rc=$?
+  if (( rc == 0 )); then
+    return 0
+  elif (( rc == 1 )); then
+    return 1
+  fi
+  log "ERROR: Line match failed for '${needle}' (grep exit ${rc})"
+  return 2
+}
+
 # Returns 0 if remote dataset exists, 1 if missing, 2 if remote check failed (uncertain).
 remote_dataset_exists() {
   local dataset="$1"
@@ -78,12 +106,16 @@ remote_dataset_exists() {
     rc=0
     ssh -n "${SSH_ARGS[@]}" "$REMOTE" "${list_cmd[@]}" >"$out_file" 2>"$err_file" || rc=$?
     if (( rc == 0 )); then
-      if grep -qxF "$dataset" "$out_file"; then
-        rm -f "$out_file" "$err_file"
-        return 0
-      fi
+      local match_rc=0
+      file_has_exact_line "$dataset" "$out_file" || match_rc=$?
       rm -f "$out_file" "$err_file"
-      return 1
+      if (( match_rc == 0 )); then
+        return 0
+      elif (( match_rc == 1 )); then
+        return 1
+      fi
+      log "ERROR: Remote dataset ${dataset}: presence uncertain (matcher failed)"
+      return 2
     fi
     if (( attempt >= max_retries )); then
       cat "$err_file" >&2
@@ -126,7 +158,7 @@ remote_flock_cmd() {
 
 remote_destroy_flock_cmd() {
   local timeout="$1" pool="$2" dataset="$3" full="$4"
-  local inner_script='echo SHIFT_PRUNE_LOCKED; if list_out=$(zfs list -H -o name -t snapshot -d 1 "$1"); then if printf "%s\n" "$list_out" | grep -qxF "$2"; then exec zfs destroy "$2"; fi; echo SHIFT_PRUNE_ALREADY_GONE; exit 0; fi; exit 1'
+  local inner_script='echo SHIFT_PRUNE_LOCKED; if list_out=$(zfs list -H -o name -t snapshot -d 1 "$1"); then if printf "%s\n" "$list_out" | { while IFS= read -r l; do [ "$l" = "$2" ] && exit 0; done; exit 1; }; then exec zfs destroy "$2"; fi; echo SHIFT_PRUNE_ALREADY_GONE; exit 0; fi; exit 1'
   _remote_flock_wrap "$timeout" "$pool" sh -c "$inner_script" _ "$dataset" "$full"
 }
 
@@ -137,10 +169,15 @@ remote_snapshot_exists() {
   if ! list_out="$(run_remote_retry zfs list -H -o name -t snapshot -d 1 "$dataset")"; then
     return 2
   fi
-  if printf '%s\n' "$list_out" | grep -qxF "${dataset}@${snap}"; then
+  local match_rc=0
+  text_has_exact_line "${dataset}@${snap}" "$list_out" || match_rc=$?
+  if (( match_rc == 0 )); then
     return 0
+  elif (( match_rc == 1 )); then
+    return 1
   fi
-  return 1
+  log "ERROR: Remote ${dataset}@${snap}: snapshot presence uncertain (matcher failed)"
+  return 2
 }
 
 # Re-check snapshot existence under the same per-pool remote flock.
@@ -163,12 +200,16 @@ remote_snapshot_exists_locked() {
     rc=0
     ssh -n "${SSH_ARGS[@]}" "$REMOTE" "$remote_cmd" >"$out_file" 2>"$err_file" || rc=$?
     if (( rc == 0 )); then
-      if grep -qxF "${dataset}@${snap}" "$out_file"; then
-        rm -f "$out_file" "$err_file"
-        return 0
-      fi
+      local match_rc=0
+      file_has_exact_line "${dataset}@${snap}" "$out_file" || match_rc=$?
       rm -f "$out_file" "$err_file"
-      return 1
+      if (( match_rc == 0 )); then
+        return 0
+      elif (( match_rc == 1 )); then
+        return 1
+      fi
+      log "ERROR: Remote ${dataset}@${snap}: locked existence check uncertain (matcher failed)"
+      return 2
     fi
     if (( rc != 255 )) && ! grep -qxF 'SHIFT_PRUNE_LOCKED' "$out_file"; then
       cat "$err_file" >&2
@@ -317,12 +358,16 @@ local_dataset_exists() {
   err_file="$(mktemp)"
   "${list_cmd[@]}" >"$out_file" 2>"$err_file" || rc=$?
   if (( rc == 0 )); then
-    if grep -qxF "$dataset" "$out_file"; then
-      rm -f "$out_file" "$err_file"
-      return 0
-    fi
+    local match_rc=0
+    file_has_exact_line "$dataset" "$out_file" || match_rc=$?
     rm -f "$out_file" "$err_file"
-    return 1
+    if (( match_rc == 0 )); then
+      return 0
+    elif (( match_rc == 1 )); then
+      return 1
+    fi
+    log "ERROR: Local dataset ${dataset}: presence uncertain (matcher failed)"
+    return 2
   fi
   cat "$err_file" >&2
   rm -f "$out_file" "$err_file"

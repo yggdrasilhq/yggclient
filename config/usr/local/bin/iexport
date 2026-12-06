@@ -19,15 +19,32 @@ fi
 
 # --- 0. Universal-auth identities: exchange client credentials for an access
 # token in-memory, so profiles.local.env never stores an expiring token.
-if [ -z "${INFISICAL_TOKEN:-}" ] && [ -n "${INFISICAL_CLIENT_ID:-}" ] && [ -n "${INFISICAL_CLIENT_SECRET:-}" ]; then
-  INFISICAL_TOKEN=$(curl -s --max-time 20 "${INFISICAL_API_URL%/}/api/v1/auth/universal-auth/login" \
-    -H 'Content-Type: application/json' \
-    -d "{\"clientId\":\"$INFISICAL_CLIENT_ID\",\"clientSecret\":\"$INFISICAL_CLIENT_SECRET\"}" \
-    | jq -r '.accessToken // empty')
-  if [ -z "$INFISICAL_TOKEN" ]; then
-    echo "iexport Error: universal-auth exchange failed (check INFISICAL_CLIENT_ID/SECRET)." >&2; exit 1;
+# When client credentials exist, the fresh exchange ALWAYS wins:
+# a stale inherited INFISICAL_TOKEN must never shadow it.
+if [ -n "${INFISICAL_CLIENT_ID:-}" ] && [ -n "${INFISICAL_CLIENT_SECRET:-}" ]; then
+  # Retry transient exchange failures (up to 3 attempts) and fall back to
+  # python3 when jq is not installed. Pass the JSON body on stdin so the
+  # client secret never appears in curl's argv.
+  INFISICAL_TOKEN=""
+  for _attempt in 1 2 3; do
+    _json=$(printf '{"clientId":"%s","clientSecret":"%s"}' "$INFISICAL_CLIENT_ID" "$INFISICAL_CLIENT_SECRET" \
+      | curl -s --max-time 20 "${INFISICAL_API_URL%/}/api/v1/auth/universal-auth/login" \
+        -H 'Content-Type: application/json' \
+        --data-binary @- || true)
+    if command -v jq >/dev/null 2>&1; then
+      INFISICAL_TOKEN=$(printf '%s' "$_json" | jq -r '.accessToken // empty' 2>/dev/null || true)
+    elif command -v python3 >/dev/null 2>&1; then
+      INFISICAL_TOKEN=$(printf '%s' "$_json" | python3 -c 'import json,sys
+try: print(json.load(sys.stdin).get("accessToken") or "")
+except Exception: print("")' 2>/dev/null || true)
+    fi
+    [ -n "$INFISICAL_TOKEN" ] && break
+    [ "$_attempt" -lt 3 ] && sleep 1
+  done
+  unset _attempt _json
+  if [ -n "${INFISICAL_TOKEN:-}" ]; then
+    export INFISICAL_TOKEN
   fi
-  export INFISICAL_TOKEN
 fi
 if [ -z "${INFISICAL_TOKEN:-}" ]; then
   echo "iexport Error: set INFISICAL_TOKEN or INFISICAL_CLIENT_ID+INFISICAL_CLIENT_SECRET." >&2; exit 1;

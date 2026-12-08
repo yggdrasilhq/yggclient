@@ -61,15 +61,22 @@ Without this, Android will eventually kill the background jobs.
 - [`android/scripts/bootstrap.sh`](/home/user/gh/yggclient/android/scripts/bootstrap.sh): installs required Termux packages and requests storage access
 - [`android/scripts/install.sh`](/home/user/gh/yggclient/android/scripts/install.sh): installs the wrapper/core binaries, boot hook, and shortcuts
 - [`android/scripts/setup-android-sync.sh`](/home/user/gh/yggclient/android/scripts/setup-android-sync.sh): configures boot, shortcuts, and scheduling
-- [`android/scripts/fetch-yggsync.sh`](/home/user/gh/yggclient/android/scripts/fetch-yggsync.sh): fetches the legacy `yggsync-core` build when needed
-- [`android/scripts/update-public-stack.sh`](/home/user/gh/yggclient/android/scripts/update-public-stack.sh): optional boot-time repo and binary refresh
-- [`android/scripts/termux-boot-sync-jobs.sh`](/home/user/gh/yggclient/android/scripts/termux-boot-sync-jobs.sh): re-registers jobs after boot via `yggsync`
+- [`android/scripts/fetch-yggsync.sh`](/home/user/gh/yggclient/android/scripts/fetch-yggsync.sh): fetches a yggsync release (a tag or `latest`), verifies it against the release `SHA256SUMS`, checks it runs, then replaces the installed binary atomically and keeps the previous copy as `.prev`
+- [`android/scripts/update-public-stack.sh`](/home/user/gh/yggclient/android/scripts/update-public-stack.sh): pulls this checkout and installs the latest verified yggsync release
+- [`android/scripts/termux-boot-sync-jobs.sh`](/home/user/gh/yggclient/android/scripts/termux-boot-sync-jobs.sh): re-registers jobs after boot via `yggsync`, runs one update, and registers the daily auto-update job
+- [`android/scripts/auto-update-job.sh`](/home/user/gh/yggclient/android/scripts/auto-update-job.sh): the daily update job (unmetered network only, one run at a time, 15-minute bound)
 
 Obsidian is now a first-class `yggsync` command/profile rather than being hidden inside the generic `fast` lane.
 The compatibility-named shortcut `sync-obsidian-resync` uses that dedicated command.
 Bulk uploads now default to a `500 MiB` cellular cap per run. Use the `sync-yggsync-bulk-force` shortcut only when you explicitly want to override that protection for one run.
 
 ## Updating
+
+Devices update themselves. At boot, and then once a day on an unmetered network, the job scheduler runs `auto-update-job.sh`: it pulls this checkout with `--ff-only` and installs the latest yggsync release after checking its checksum. Progress is logged to `~/.local/state/ygg_client/termux-boot.log`. To opt out, export `YGG_AUTO_UPDATE=0` for the boot script; the daily job is then cancelled at the next boot. To pin a version, set `YGGSYNC_VERSION=v0.4.3`.
+
+A device installed before auto-update existed needs one manual update, or a reboot after pulling, to register the job.
+
+To update by hand:
 
 Update the checkout:
 

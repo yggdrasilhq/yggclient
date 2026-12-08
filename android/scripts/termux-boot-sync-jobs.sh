@@ -17,7 +17,7 @@ BOOT_LOG="$HOME/.local/state/ygg_client/termux-boot.log"
 mkdir -p "$(dirname "$BOOT_LOG")"
 echo "$(date '+%Y-%m-%d %H:%M:%S') - Termux:Boot script started." >> "$BOOT_LOG"
 
-AUTO_UPDATE="${YGG_AUTO_UPDATE:-0}"
+AUTO_UPDATE="${YGG_AUTO_UPDATE:-1}"
 UPDATE_SCRIPT="$YGG_CLIENT_DIR/android/scripts/update-public-stack.sh"
 
 # Wait a bit for network connectivity and Termux API to potentially establish
@@ -25,7 +25,7 @@ sleep 30
 
 if [[ "$AUTO_UPDATE" == "1" && -x "$UPDATE_SCRIPT" ]]; then
   echo "$(date '+%Y-%m-%d %H:%M:%S') - Running auto-update step..." >> "$BOOT_LOG"
-  bash "$UPDATE_SCRIPT" || echo "$(date '+%Y-%m-%d %H:%M:%S') - Auto-update step failed." >> "$BOOT_LOG"
+  timeout 900 bash "$UPDATE_SCRIPT" || echo "$(date '+%Y-%m-%d %H:%M:%S') - Auto-update step failed." >> "$BOOT_LOG"
 fi
 
 OBSIDIAN_PERIOD_MS="${YGG_OBSIDIAN_PERIOD_MS:-${YGG_FAST_PERIOD_MS:-10800000}}"
@@ -42,3 +42,16 @@ echo "$(date '+%Y-%m-%d %H:%M:%S') - Reinstalling scheduled yggsync jobs..." >> 
   -bulk-period-ms "$BULK_PERIOD_MS" >> "$BOOT_LOG" 2>&1
 
 echo "$(date '+%Y-%m-%d %H:%M:%S') - Sync jobs registration finished." >> "$BOOT_LOG"
+
+# Keep the device current between reboots: a daily job (unmetered network)
+# pulls this checkout and installs the latest verified yggsync release.
+# Set YGG_AUTO_UPDATE=0 to opt out; the job is then cancelled.
+AUTO_UPDATE_JOB_ID="${YGG_AUTO_UPDATE_JOB_ID:-103}"
+if [[ "$AUTO_UPDATE" == "1" ]]; then
+  timeout 30 termux-job-scheduler --job-id "$AUTO_UPDATE_JOB_ID" \
+    --script "$YGG_CLIENT_DIR/android/scripts/auto-update-job.sh" \
+    --period-ms 86400000 --network unmetered --persisted true >> "$BOOT_LOG" 2>&1 \
+    || echo "$(date '+%Y-%m-%d %H:%M:%S') - Auto-update job registration failed." >> "$BOOT_LOG"
+else
+  timeout 30 termux-job-scheduler --cancel --job-id "$AUTO_UPDATE_JOB_ID" >> "$BOOT_LOG" 2>&1 || true
+fi

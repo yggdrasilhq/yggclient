@@ -6,7 +6,8 @@ YGG_CLIENT_DIR_DEFAULT="$(cd "$SCRIPT_DIR_SELF/../.." && pwd)"
 YGG_CLIENT_DIR="${YGG_CLIENT_DIR:-$YGG_CLIENT_DIR_DEFAULT}"
 BOOT_LOG="$HOME/.local/state/ygg_client/termux-boot.log"
 LOCAL_BIN="$HOME/.local/bin"
-YGGSYNC_TARGET_VERSION="${YGGSYNC_VERSION:-v0.3.0}"
+YGGSYNC_TARGET_VERSION="${YGGSYNC_VERSION:-latest}"
+YGGSYNC_REPO="${YGGSYNC_REPO:-https://github.com/yggdrasilhq/yggsync}"
 
 log() {
   printf '%s - %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$BOOT_LOG"
@@ -29,12 +30,19 @@ if [[ -x "$YGG_CLIENT_DIR/android/scripts/fetch-yggsync.sh" ]]; then
   if [[ -x "$LOCAL_BIN/yggsync" ]]; then
     current_version="$("$LOCAL_BIN/yggsync" -version 2>/dev/null | awk '{print $2}' || true)"
   fi
-  if [[ "$current_version" == "${YGGSYNC_TARGET_VERSION#v}" ]]; then
-    log "Auto-update: installed yggsync already matches ${YGGSYNC_TARGET_VERSION}; skipping fetch."
+  target="$YGGSYNC_TARGET_VERSION"
+  if [[ "$target" == "latest" ]]; then
+    target="$(curl -sI --max-time 30 "${YGGSYNC_REPO%/}/releases/latest" \
+      | tr -d '\r' | awk -F/ 'tolower($1) ~ /^location:/ {print $NF}' || true)"
+  fi
+  if [[ -z "$target" ]]; then
+    log "Auto-update: could not resolve the yggsync release; keeping the installed binary."
+  elif [[ "$current_version" == "${target#v}" ]]; then
+    log "Auto-update: installed yggsync already matches ${target}; skipping fetch."
   else
-    log "Auto-update: refreshing yggsync release binary to ${YGGSYNC_TARGET_VERSION}."
+    log "Auto-update: refreshing yggsync release binary to ${target}."
     mkdir -p "$LOCAL_BIN"
-    if OUT="$LOCAL_BIN/yggsync" bash "$YGG_CLIENT_DIR/android/scripts/fetch-yggsync.sh" "$YGGSYNC_TARGET_VERSION" >>"$BOOT_LOG" 2>&1; then
+    if OUT="$LOCAL_BIN/yggsync" bash "$YGG_CLIENT_DIR/android/scripts/fetch-yggsync.sh" "$target" >>"$BOOT_LOG" 2>&1; then
       log "Auto-update: yggsync refresh succeeded."
     else
       log "Auto-update: yggsync refresh failed; keeping existing binary."

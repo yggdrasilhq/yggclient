@@ -1,6 +1,13 @@
 #!/data/data/com.termux/files/usr/bin/bash
 set -euo pipefail
 
+ENV_FILE="${YGG_CLIENT_ENV:-$HOME/.config/ygg_client.env}"
+if [[ -f "$ENV_FILE" ]]; then
+  set -a
+  source "$ENV_FILE"
+  set +a
+fi
+
 # This script is intended to be run by Termux:Boot
 # It re-registers the periodic sync job(s) through yggsync itself.
 
@@ -23,9 +30,9 @@ UPDATE_SCRIPT="$YGG_CLIENT_DIR/android/scripts/update-public-stack.sh"
 # Wait a bit for network connectivity and Termux API to potentially establish
 sleep 30
 
-if [[ "$AUTO_UPDATE" == "1" && -x "$UPDATE_SCRIPT" ]]; then
+if [[ "$AUTO_UPDATE" == "1" && "${YGG_SKIP_UPDATE_ONCE:-0}" != "1" && -x "$UPDATE_SCRIPT" ]]; then
   echo "$(date '+%Y-%m-%d %H:%M:%S') - Running auto-update step..." >> "$BOOT_LOG"
-  timeout 900 bash "$UPDATE_SCRIPT" || echo "$(date '+%Y-%m-%d %H:%M:%S') - Auto-update step failed." >> "$BOOT_LOG"
+  bash "$YGG_CLIENT_DIR/android/scripts/auto-update-job.sh" || echo "$(date '+%Y-%m-%d %H:%M:%S') - Auto-update step failed." >> "$BOOT_LOG"
 fi
 
 OBSIDIAN_PERIOD_MS="${YGG_OBSIDIAN_PERIOD_MS:-${YGG_FAST_PERIOD_MS:-10800000}}"

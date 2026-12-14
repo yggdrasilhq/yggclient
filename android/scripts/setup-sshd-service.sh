@@ -51,7 +51,7 @@ set -uo pipefail
 #                             e.g. your VPN range plus your LAN. Empty means no
 #                             source restriction (allowed, but say so out loud).
 #   YGG_SSHD_PORT             listen port, default 8022
-#   YGG_SSHD_WATCHDOG_JOB_ID  job-scheduler id for the watchdog, default 103
+#   YGG_SSHD_WATCHDOG_JOB_ID  job-scheduler id for the watchdog, default 104
 #   YGG_SSHD_WATCHDOG_PERIOD_MS  watchdog period, default 900000 (15 min, the
 #                             Android minimum)
 
@@ -67,7 +67,7 @@ fi
 WORKSTATION_KEY="${YGG_SSHD_AUTHORIZED_KEY:-}"
 ALLOWED_SOURCES="${YGG_SSHD_ALLOWED_SOURCES:-}"
 PORT="${YGG_SSHD_PORT:-8022}"
-WATCHDOG_JOB_ID="${YGG_SSHD_WATCHDOG_JOB_ID:-103}"
+WATCHDOG_JOB_ID="${YGG_SSHD_WATCHDOG_JOB_ID:-104}"
 WATCHDOG_PERIOD_MS="${YGG_SSHD_WATCHDOG_PERIOD_MS:-900000}"
 
 SSHD_CONF="$PREFIX/etc/ssh/sshd_config"

@@ -120,6 +120,6 @@ ensure_alias "alias ll='ls -alF'"
 ensure_alias "alias hh=\"cat ~/.bash_history | grep\""
 
 log "Initial job scheduling..."
-YGG_AUTO_UPDATE=0 bash "$TERMUX_BOOT_SCRIPT" || log "Warning: job scheduling script returned non-zero"
+YGG_SKIP_UPDATE_ONCE=1 bash "$TERMUX_BOOT_SCRIPT" || log "Warning: job scheduling script returned non-zero"
 
 log "Done. Review $CONFIG_PATH, $RUNTIME_PATH, and ensure SAMBA_PASSWORD is exported in your Termux environment."

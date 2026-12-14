@@ -58,6 +58,7 @@ type   = "retained_copy"
 local  = "~/storage/shared/Documents/CubeCallRecorder/All"
 remote = "nas:cubecallACR/${SAMBA_USER}"
 local_retention_days = 90
+exclude = [".nomedia"]
 
 [[jobs]]
 name   = "androidfs"

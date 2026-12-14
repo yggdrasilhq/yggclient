@@ -4,6 +4,9 @@ This file tracks user-visible changes in `yggclient`.
 
 ## Unreleased
 
+- Keep the Android update job registered after installation and give the SSH
+  watchdog its own job ID. Boot and daily updates now share a lock and read
+  persistent overrides. Exclude the Android media marker from recording backups.
 - Add `android/scripts/setup-sshd-service.sh`: boot-persistent, key-only Termux
   sshd for phones driven from a workstation. Operator action: run it once per
   phone, after putting the workstation key and its allowed source CIDRs in

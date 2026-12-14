@@ -72,7 +72,9 @@ Bulk uploads now default to a `500 MiB` cellular cap per run. Use the `sync-yggs
 
 ## Updating
 
-Devices update themselves. At boot, and then once a day on an unmetered network, the job scheduler runs `auto-update-job.sh`: it pulls this checkout with `--ff-only` and installs the latest yggsync release after checking its checksum. Progress is logged to `~/.local/state/ygg_client/termux-boot.log`. To opt out, export `YGG_AUTO_UPDATE=0` for the boot script; the daily job is then cancelled at the next boot. To pin a version, set `YGGSYNC_VERSION=v0.4.3`.
+Devices update themselves. At boot, and then once a day on an unmetered network, the job scheduler runs `auto-update-job.sh`: it pulls this checkout with `--ff-only` and installs the latest yggsync release after checking its checksum. Progress is logged to `~/.local/state/ygg_client/termux-boot.log`. Set `YGG_AUTO_UPDATE=0` in `~/.config/ygg_client.env` to opt out at the next boot. To pin a version, set `YGGSYNC_VERSION=v0.4.3` in the same file.
+
+The update job uses ID 103; the SSH watchdog uses 104. If either is missing, check `termux-job-scheduler --print` and rerun its setup. A checkout with local changes or diverged history cannot fast-forward: inspect the boot log and preserve those changes before updating it.
 
 A device installed before auto-update existed needs one manual update, or a reboot after pulling, to register the job.
 

@@ -89,48 +89,44 @@ list_snapshots_local() {
     | awk -F'@' -v ds="$dataset" '$1 == ds {print $2}'
 }
 
+# Prints the remote snapshots of a dataset. A dataset that does not exist yet has
+# none, which is a normal first run. Anything else that keeps the remote from
+# answering (it is down, it hangs, the pool is not imported) returns 2: callers
+# must never read it as "the remote has no snapshots".
 list_snapshots_remote() {
-  local dataset="$1"
-  ssh -n "${SSH_ARGS[@]}" "$REMOTE" zfs list -H -t snapshot -o name -s creation -r "$dataset" \
-    | awk -F'@' -v ds="$dataset" '$1 == ds {print $2}'
+  local dataset="$1" out err rc=0
+  err="$(mktemp)"
+  out="$(ssh -n "${SSH_ARGS[@]}" "$REMOTE" zfs list -H -t snapshot -o name -s creation -r "$dataset" 2>"$err")" || rc=$?
+  if (( rc != 0 )); then
+    if (( rc != 255 )) && grep -q "dataset does not exist" "$err"; then
+      # The pool must be there: a missing pool gives the same message.
+      if ssh -n "${SSH_ARGS[@]}" "$REMOTE" zfs list -H -o name "${dataset%%/*}" >/dev/null 2>&1; then
+        rm -f "$err"
+        return 0
+      fi
+    fi
+    log "Cannot list snapshots of ${dataset} on ${REMOTE} (exit ${rc}): $(tail -n 1 "$err")"
+    rm -f "$err"
+    return 2
+  fi
+  rm -f "$err"
+  awk -F'@' -v ds="$dataset" '$1 == ds {print $2}' <<< "$out"
 }
 
+# Newest snapshot in both lists. One made by hand on both sides will do: starting
+# from it keeps the remote's history, where a full send would have to replace it.
 latest_common_snapshot() {
-  local src_loc="$1"
-  local src_dataset="$2"
-  local dst_loc="$3"
-  local dst_dataset="$4"
-  local -a src_snaps=()
-  local -a dst_snaps=()
-  local snap
-
-  if [[ "$src_loc" == "local" ]]; then
-    mapfile -t src_snaps < <(list_snapshots_local "$src_dataset")
-  else
-    mapfile -t src_snaps < <(list_snapshots_remote "$src_dataset")
-  fi
-
-  if [[ "$dst_loc" == "local" ]]; then
-    mapfile -t dst_snaps < <(list_snapshots_local "$dst_dataset")
-  else
-    mapfile -t dst_snaps < <(list_snapshots_remote "$dst_dataset")
-  fi
-
+  local src_list="$1" dst_list="$2" snap found=""
   declare -A dst_map=()
-  for snap in "${dst_snaps[@]}"; do
-    dst_map["$snap"]=1
-  done
-
-  local i
-  for ((i = ${#src_snaps[@]} - 1; i >= 0; i--)); do
-    snap="${src_snaps[$i]}"
-    if [[ "$snap" == "${SNAPSHOT_PREFIX}-"* ]] && [[ -n "${dst_map[$snap]:-}" ]]; then
-      printf '%s\n' "$snap"
-      return 0
+  while IFS= read -r snap; do
+    [[ -n "$snap" ]] && dst_map["$snap"]=1
+  done <<< "$dst_list"
+  while IFS= read -r snap; do
+    if [[ -n "$snap" && -n "${dst_map[$snap]:-}" ]]; then
+      found="$snap"
     fi
-  done
-
-  return 1
+  done <<< "$src_list"
+  [[ -n "$found" ]] && printf '%s\n' "$found"
 }
 
 run_cmd() {
@@ -347,13 +343,18 @@ replicate_pair() {
     if [[ "$DRY_RUN" == "1" && "$MODE" != "full" ]]; then
       log "Dry-run: skipping common snapshot discovery; previewing full send"
     elif [[ "$MODE" != "full" ]]; then
-      if common="$(latest_common_snapshot local "$SRC_DATASET" remote "$DST_DATASET" 2>/dev/null)"; then
+      # One listing serves the comparison and the clean-up below, so the remote
+      # cannot answer differently between the two.
+      local src_list dst_list
+      src_list="$(list_snapshots_local "$SRC_DATASET")" || die "Cannot list local snapshots of ${SRC_DATASET}"
+      dst_list="$(list_snapshots_remote "$DST_DATASET")" || die "Nothing sent and nothing deleted; will try again next run"
+      if common="$(latest_common_snapshot "$src_list" "$dst_list")"; then
         log "Using incremental base snapshot: ${common}"
       else
         if [[ "$MODE" == "incremental" ]]; then
-          die "No common ${SNAPSHOT_PREFIX}-* snapshot found for incremental send (${SRC_DATASET})"
+          die "No common snapshot found for incremental send (${SRC_DATASET})"
         fi
-        log "No common ${SNAPSHOT_PREFIX}-* snapshot found; falling back to full send"
+        log "No common snapshot found; falling back to full send"
 
         # A full send refuses to overwrite a destination that still holds
         # snapshots. When local retention has pruned past everything the
@@ -362,7 +363,7 @@ replicate_pair() {
         # stale remote snapshots so the full send can land.
         if [[ "$AUTO_RECONCILE" == "1" ]]; then
           local -a stale_snaps=()
-          mapfile -t stale_snaps < <(list_snapshots_remote "$DST_DATASET" 2>/dev/null | grep "^${SNAPSHOT_PREFIX}-" || true)
+          mapfile -t stale_snaps < <(grep "^${SNAPSHOT_PREFIX}-" <<< "$dst_list" || true)
           if (( ${#stale_snaps[@]} > 0 )); then
             log "Reconcile: destroying ${#stale_snaps[@]} stale remote ${SNAPSHOT_PREFIX}-* snapshot(s) on ${DST_DATASET} (no common base with local)"
             local stale_snap
@@ -373,7 +374,7 @@ replicate_pair() {
           fi
         else
           local stale_count
-          stale_count="$(list_snapshots_remote "$DST_DATASET" 2>/dev/null | grep -c "^${SNAPSHOT_PREFIX}-" || true)"
+          stale_count="$(grep -c "^${SNAPSHOT_PREFIX}-" <<< "$dst_list" || true)"
           if (( stale_count > 0 )); then
             die "Remote ${DST_DATASET} holds ${stale_count} stale ${SNAPSHOT_PREFIX}-* snapshot(s) with no common base; a full send cannot overwrite them. Destroy them manually or set SHIFT_AUTO_RECONCILE=1."
           fi
@@ -391,13 +392,18 @@ replicate_pair() {
     if [[ "$DRY_RUN" == "1" && "$MODE" != "full" ]]; then
       log "Dry-run: skipping common snapshot discovery; previewing full send"
     elif [[ "$MODE" != "full" ]]; then
-      if common="$(latest_common_snapshot remote "$SRC_DATASET" local "$DST_DATASET" 2>/dev/null)"; then
+      local src_list dst_list=""
+      src_list="$(list_snapshots_remote "$SRC_DATASET")" || die "Nothing received; will try again next run"
+      if dataset_exists_local "$DST_DATASET"; then
+        dst_list="$(list_snapshots_local "$DST_DATASET")" || die "Cannot list local snapshots of ${DST_DATASET}"
+      fi
+      if common="$(latest_common_snapshot "$src_list" "$dst_list")"; then
         log "Using incremental base snapshot: ${common}"
       else
         if [[ "$MODE" == "incremental" ]]; then
-          die "No common ${SNAPSHOT_PREFIX}-* snapshot found for incremental receive (${SRC_DATASET})"
+          die "No common snapshot found for incremental receive (${SRC_DATASET})"
         fi
-        log "No common ${SNAPSHOT_PREFIX}-* snapshot found; falling back to full send"
+        log "No common snapshot found; falling back to full send"
       fi
     fi
 

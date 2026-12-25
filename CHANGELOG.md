@@ -4,6 +4,9 @@ This file tracks user-visible changes in `yggclient`.
 
 ## Unreleased
 
+- Shell secret loading no longer hangs on a locked desktop keyring, and a
+  refresh that fails (for example while the secret server is down) now loads the
+  previous cache with a warning. The cache file is readable by its owner only.
 - Keep the Android update job registered after installation and give the SSH
   watchdog its own job ID. Boot and daily updates now share a lock and read
   persistent overrides. Exclude the Android media marker from recording backups.

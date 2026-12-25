@@ -42,6 +42,10 @@ set -euo pipefail
 state_dir="${IEXPORT_TEST_STATE:?}"
 printf '%s\n' "$*" > "$state_dir/infisical_args.log"
 printf '%s' "${INFISICAL_TOKEN:-}" > "$state_dir/infisical_token_env.log"
+printf '%s' "${DBUS_SESSION_BUS_ADDRESS:-}" > "$state_dir/infisical_bus_env.log"
+if [ -n "${FAKE_INFISICAL_HANG:-}" ]; then
+  exec sleep "$FAKE_INFISICAL_HANG"
+fi
 printf 'EXAMPLE_SECRET=example-value\n'
 EOF
 chmod +x "$FAKE_BIN/infisical"
@@ -51,7 +55,7 @@ NOJQ_BIN="$TMPDIR_TEST/nojq_bin"
 mkdir -p "$NOJQ_BIN"
 ln -s "$FAKE_BIN/curl" "$NOJQ_BIN/curl"
 ln -s "$FAKE_BIN/infisical" "$NOJQ_BIN/infisical"
-for cmd in bash cat python3 sed grep printenv sleep; do
+for cmd in bash cat python3 sed grep printenv sleep timeout; do
   cmd_path="$(command -v "$cmd")"
   ln -s "$cmd_path" "$NOJQ_BIN/$cmd"
 done
@@ -245,5 +249,57 @@ assert data["clientId"] == os.environ["EXPECT_ID"], f"clientId mismatch: {data!r
 assert data["clientSecret"] == os.environ["EXPECT_SECRET"], f"clientSecret mismatch: {data!r}"
 ' "$S6_py/curl_stdin.log"
 assert_not_contains "$(cat "$S6_py/curl_argv.log")" "$special_secret" "case6_py special secret must not appear in curl argv"
+
+# --- Test 7: The CLI is kept off the session bus and cannot hang the caller ---
+S7="$(run_case case7)"
+set +e
+PATH="$FAKE_BIN:$PATH" \
+IEXPORT_TEST_STATE="$S7" \
+FAKE_INFISICAL_HANG=30 \
+IEXPORT_TIMEOUT=1 \
+DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/example/bus" \
+INFISICAL_PROJECT_ID="example-project-id" \
+INFISICAL_API_URL="https://secrets.example.invalid" \
+INFISICAL_TOKEN="example-token" \
+INFISICAL_CLIENT_ID="" \
+INFISICAL_CLIENT_SECRET="" \
+bash "$IEXPORT" >/dev/null 2>&1
+rc7=$?
+set -e
+if [ "$rc7" -ne 124 ]; then
+  echo "FAIL: case7 expected the hung CLI to be stopped with 124, got $rc7" >&2
+  exit 1
+fi
+assert_contains "$(cat "$S7/infisical_bus_env.log")" "unix:path=/nonexistent" "case7 CLI must not see the session bus"
+
+# --- Test 8: A failed refresh keeps the previous cache, and only then ---
+TEMPLATE="$REPO_ROOT/config/bashrc/infisical.template"
+cat > "$FAKE_BIN/iexport" <<'EOF'
+#!/bin/bash
+[ -n "${FAKE_IEXPORT_FAIL:-}" ] && exit 1
+printf 'export EXAMPLE_SECRET=fresh-value\n'
+EOF
+chmod +x "$FAKE_BIN/iexport"
+
+load_template() {
+  env -i PATH="$FAKE_BIN:$PATH" HOME="$1" FAKE_IEXPORT_FAIL="$2" \
+    INFISICAL_PROJECT_ID="example-project-id" \
+    INFISICAL_API_URL="https://secrets.example.invalid" \
+    INFISICAL_TOKEN="example-token" \
+    bash -c '. "$1"; printf "value=%s\n" "${EXAMPLE_SECRET:-none}"' _ "$TEMPLATE" 2>&1
+}
+
+H8="$(run_case case8)"
+assert_contains "$(load_template "$H8" 1)" "value=none" "case8 no cache and no server gives no secrets"
+[ -z "$(ls -A "$H8")" ] || { echo "FAIL: case8 failed refresh left a file behind" >&2; exit 1; }
+assert_contains "$(load_template "$H8" "")" "value=fresh-value" "case8 successful refresh loads secrets"
+[ "$(stat -c %a "$H8/.infisical_secrets")" = "600" ] || { echo "FAIL: case8 cache must be owner-only" >&2; exit 1; }
+touch -d '2 hours ago' "$H8/.infisical_secrets"
+before="$(stat -c %Y "$H8/.infisical_secrets")"
+out8="$(load_template "$H8" 1)"
+assert_contains "$out8" "value=fresh-value" "case8 stale cache is loaded when the refresh fails"
+assert_contains "$out8" "using secrets cached at" "case8 stale cache is announced"
+[ "$(stat -c %Y "$H8/.infisical_secrets")" = "$before" ] || { echo "FAIL: case8 stale cache must not look fresh" >&2; exit 1; }
+[ "$(ls -A "$H8")" = ".infisical_secrets" ] || { echo "FAIL: case8 left a temporary file behind" >&2; exit 1; }
 
 echo "PASS: all iexport tests passed"

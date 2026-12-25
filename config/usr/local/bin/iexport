@@ -70,7 +70,14 @@ fi
 # --- 1. Fetch all raw secrets from Infisical ---
 # We use the 'dotenv' format and pipe it through 'sed' to immediately
 # prepend the 'export' keyword. The result is stored in a variable.
-SECRETS=$(infisical "${INFISICAL_DOMAIN_ARGS[@]}" export --format=dotenv --projectId="$INFISICAL_PROJECT_ID" | sed 's/^/export /')
+# The CLI consults the desktop keyring for a saved user login even though the
+# token is already in the environment. On a machine with no desktop, a locked
+# keyring raises an unlock prompt nobody can answer and the CLI waits forever.
+# Point this one process at a session bus that does not exist, and bound the
+# call so that a shell can never hang on it.
+SECRETS=$(DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent \
+  timeout "${IEXPORT_TIMEOUT:-60}" \
+  infisical "${INFISICAL_DOMAIN_ARGS[@]}" export --format=dotenv --projectId="$INFISICAL_PROJECT_ID" | sed 's/^/export /')
 
 # --- 2. Load these secrets into the current script's environment ---
 # This 'eval' is crucial. It makes the variables like ACTIVE_GEMINI_API_KEY

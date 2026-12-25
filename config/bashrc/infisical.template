@@ -64,14 +64,26 @@ else
   #echo "Refreshing secrets from Infisical..." >&2 # Message to stderr
   
   # 'iexport' produces the perfect 'export KEY=VALUE' output for our cache file.
-  # A failed refresh must NOT become a fresh cache (that masks the outage for a
-  # full TTL and surfaces the error only on the next hour's terminal open).
-  if ! iexport > "$INFISICAL_CACHE_FILE"; then
-    rm -f "$INFISICAL_CACHE_FILE"
-    echo "infisical.template: secret refresh failed; continuing without secrets" >&2
-    return 0
+  # It is written aside first (mktemp files are readable by the owner only) and
+  # moved into place on success. A failed refresh must NOT become a fresh cache,
+  # which would mask the outage for a full TTL. The previous cache keeps its old
+  # timestamp and is loaded with a warning, so a secret server that is down for
+  # a while does not leave every new shell without keys, and the next shell
+  # tries again.
+  INFISICAL_CACHE_NEW="$(mktemp "${INFISICAL_CACHE_FILE}.XXXXXX")"
+  if [ -n "$INFISICAL_CACHE_NEW" ] && iexport > "$INFISICAL_CACHE_NEW"; then
+    mv -f "$INFISICAL_CACHE_NEW" "$INFISICAL_CACHE_FILE"
+  else
+    rm -f "$INFISICAL_CACHE_NEW"
+    unset INFISICAL_CACHE_NEW
+    if [ ! -f "$INFISICAL_CACHE_FILE" ]; then
+      echo "infisical.template: secret refresh failed; continuing without secrets" >&2
+      return 0
+    fi
+    echo "infisical.template: secret refresh failed; using secrets cached at $(date -r "$INFISICAL_CACHE_FILE" '+%F %T')" >&2
   fi
+  unset INFISICAL_CACHE_NEW
 
-  # Load the secrets from the newly created cache file.
+  # Load the secrets from the cache file.
   source "$INFISICAL_CACHE_FILE"
 fi

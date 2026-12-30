@@ -62,3 +62,17 @@ if [[ "$AUTO_UPDATE" == "1" ]]; then
 else
   timeout 30 termux-job-scheduler --cancel --job-id "$AUTO_UPDATE_JOB_ID" >> "$BOOT_LOG" 2>&1 || true
 fi
+
+# Gentle offline reminder when no successful backup has completed in N days
+# (default: 5 days, repeat cooldown 72h). Uses --network none so it still fires
+# while VPN / backup network is turned off to save battery.
+SYNC_REMINDER="${YGG_SYNC_REMINDER:-1}"
+SYNC_REMINDER_JOB_ID="${YGG_SYNC_REMINDER_JOB_ID:-105}"
+if [[ "$SYNC_REMINDER" == "1" ]]; then
+  timeout 30 termux-job-scheduler --job-id "$SYNC_REMINDER_JOB_ID" \
+    --script "$YGG_CLIENT_DIR/android/scripts/stale-sync-reminder.sh" \
+    --period-ms 86400000 --network none --persisted true >> "$BOOT_LOG" 2>&1 \
+    || echo "$(date '+%Y-%m-%d %H:%M:%S') - Stale-sync reminder job registration failed." >> "$BOOT_LOG"
+else
+  timeout 30 termux-job-scheduler --cancel --job-id "$SYNC_REMINDER_JOB_ID" >> "$BOOT_LOG" 2>&1 || true
+fi

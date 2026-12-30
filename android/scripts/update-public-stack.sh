@@ -57,4 +57,26 @@ for dir in "$HOME/.shortcuts/tasks" "$HOME/.termux/widget/dynamic_shortcuts"; do
   chmod +x "$dir"/* >>"$BOOT_LOG" 2>&1 || true
 done
 
+# Ensure the offline stale-sync reminder job (105) is registered after updates
+# too, so devices pick it up without needing a reboot.
+ENV_FILE="${YGG_CLIENT_ENV:-$HOME/.config/ygg_client.env}"
+if [[ -f "$ENV_FILE" ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
+  set +a
+fi
+SYNC_REMINDER="${YGG_SYNC_REMINDER:-1}"
+SYNC_REMINDER_JOB_ID="${YGG_SYNC_REMINDER_JOB_ID:-105}"
+if command -v termux-job-scheduler >/dev/null 2>&1 && [[ -x "$YGG_CLIENT_DIR/android/scripts/stale-sync-reminder.sh" ]]; then
+  if [[ "$SYNC_REMINDER" == "1" ]]; then
+    timeout 30 termux-job-scheduler --job-id "$SYNC_REMINDER_JOB_ID" \
+      --script "$YGG_CLIENT_DIR/android/scripts/stale-sync-reminder.sh" \
+      --period-ms 86400000 --network none --persisted true >> "$BOOT_LOG" 2>&1 \
+      || log "Auto-update: stale-sync reminder job registration failed."
+  else
+    timeout 30 termux-job-scheduler --cancel --job-id "$SYNC_REMINDER_JOB_ID" >> "$BOOT_LOG" 2>&1 || true
+  fi
+fi
+
 log "Auto-update: shortcut refresh complete."
